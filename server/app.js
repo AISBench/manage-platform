@@ -22,6 +22,7 @@ import { buildItemContext } from './agent-context.js';
 import { agentDraftSchema, agentActionSchema, formatDraftError } from './agent-draft.js';
 import { validateInlineComments, inlineCommentFormatError } from './inline-review.js';
 import { createAgentToken, listAgentTokens, revokeAgentToken, resolveAgentToken } from './agent-tokens.js';
+import { isAutoReviewEnabled, setAutoReviewEnabled } from './agent-auto-review.js';
 import { createTask as createAgentTask, listTasksForMember, listTasksForItem, listQueuedForToken, getTask as getAgentTask, claimTask as claimAgentTask, submitDraft as submitAgentDraft, getDraft as getAgentDraft, getLatestDraftForItem, listDraftsForMember, markPublished, markPublishError, markDeclined, updateDraftPayload } from './agent-tasks.js';
 import { issueDraftSchema, formatIssueDraftError, inspectIssueDraft, attachDuplicateScores, duplicateBlockers, buildIssuePayload } from './agent-issue.js';
 import { prDraftSchema, formatPrDraftError, verifyPrResult } from './agent-pr.js';
@@ -599,6 +600,17 @@ export function createApp(config,{db=openDatabase(config.dbPath),integrations={}
   app.post('/api/sync',requireAdmin,async(req,res)=>{fresh(req,true);const result=await services.sync();audit(req,'integration.sync','repository',config.repo);res.json(result);});
   // ---- Agent access: member-side token management, tasks and draft review ----
   if(agentEnabled) {
+    app.get('/api/agent/settings',(req,res)=>{
+      fresh(req);z.object({}).strict().parse(req.query||{});
+      res.json({autoReviewNewPr:isAutoReviewEnabled(db,req.member.id)});
+    });
+    app.put('/api/agent/settings',(req,res)=>{
+      fresh(req);
+      const body=z.object({autoReviewNewPr:z.boolean()}).strict().parse(req.body||{});
+      const enabled=setAutoReviewEnabled(db,req.member.id,body.autoReviewNewPr);
+      audit(req,'agent.settings.update','member',req.member.id,null,{autoReviewNewPr:enabled});
+      res.json({autoReviewNewPr:enabled});
+    });
     app.get('/api/agent/tokens',(req,res)=>{
       fresh(req);z.object({}).strict().parse(req.query);
       res.json({tokens:listAgentTokens(db,req.member.id)});

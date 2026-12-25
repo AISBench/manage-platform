@@ -130,6 +130,8 @@ Personal tokens (`ask_…`, stored as SHA-256) authenticate the Bearer routes un
 | Method and route | Request / response |
 | --- | --- |
 | GET /api/agent/me | `{memberId,login,name,scopes}` |
+| GET /api/agent/settings | Member `{autoReviewNewPr}`; per-member opt-in for automatic review tasks, default `false` |
+| PUT /api/agent/settings | Member `{autoReviewNewPr:boolean}` → `{autoReviewNewPr}` |
 | GET /api/agent/tasks | `{tasks}` queued/claimed only, each with `kind`, optional `item`, `target`, `hint`, `replyTo` |
 | POST /api/agent/tasks/:id/claim | `{}` → `{ok:true}`; idempotent |
 | GET /api/agent/tasks/:id/context | `item_review` returns whitelisted item facts; `issue_create` returns `{templates,labels,instructions}`; `pr_create` adds `{devflow:{sha,skill,references},instructions}` |
@@ -145,3 +147,5 @@ Personal tokens (`ask_…`, stored as SHA-256) authenticate the Bearer routes un
 | POST /api/agent/drafts/:id/decline | Member `{}` → `{draft}` |
 
 Issue drafts must include every template label and required field; the platform renders the body from the template. Duplicate candidates scoring at least 0.8 must be confirmed explicitly before publishing. PR results must target the configured repository, be authored by the member, link the task issue, match the reported `head_sha`, and contain no FAIL gate; local evidence is always reported as unverified.
+
+Auto review is per-member and off by default. When a member enables `autoReviewNewPr`, every newly synced open PR (after the initial baseline sync) creates one queued `item_review` task for that member, idempotent per PR/member, with hint `新 PR 自动检视`. Members that are not active, or deployments with agent access disabled, never receive auto tasks; closing the switch stops future tasks without touching existing ones.

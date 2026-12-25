@@ -6,6 +6,7 @@ import { decryptWebhookUrl } from './feishu-webhooks.js';
 import { createPublicService } from './public-service.js';
 import { mentionLogins, syncConversationBatch, upsertFromWebhook } from './conversation.js';
 import { syncRepositoryLabels } from './labels.js';
+import { createAutoReviewTasks } from './agent-auto-review.js';
 
 export function isQuietTime(start,end,now=new Date()) {
   if (!start || !end || start===end) return false;
@@ -257,6 +258,10 @@ export function createServices(db,config,integrations={}) {
         publicPortal.commitProjection(publicSnapshot);
         const lastSync=nowISO();setSetting(db,'lastSync',lastSync);setSetting(db,'syncError',null);setSetting(db,'nextSyncAllowedAt',null);
         addActivity(db,'GitHub 同步完成',`同步 ${snapshot.length} 条 PR / Issue，保留平台处理字段。`);db.exec('COMMIT');
+        if(hadBaseline&&newItems.length) {
+          try { createAutoReviewTasks(db,config,newItems); }
+          catch { addActivity(db,'自动检视任务创建失败','新 PR 已同步，但自动检视任务创建失败'); }
+        }
         if(hadBaseline&&newItems.length&&getSetting(db,'rules').enabled) {
           try {
             for(const item of newItems) {
