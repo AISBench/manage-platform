@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Bot, Check, CircleAlert, Clock3, Copy, ExternalLink, KeyRound, LoaderCircle, Plus, Terminal, Trash2, Wrench } from 'lucide-react';
+import { Bell, Bot, Check, CircleAlert, Clock3, Copy, ExternalLink, KeyRound, LoaderCircle, Plus, Terminal, Trash2, Wrench } from 'lucide-react';
 import { api } from './api.js';
 import { Badge, Empty, Spinner } from './ui.jsx';
 import Markdown from './Markdown.jsx';
@@ -280,6 +280,8 @@ export default function AgentHub({ session, notify }) {
   const [selected, setSelected] = useState({});
   const [busy, setBusy] = useState('');
   const [clientId, setClientId] = useState('claude-code');
+  const [autoReview, setAutoReview] = useState(null);
+  const [autoReviewBusy, setAutoReviewBusy] = useState(false);
 
   const origin = window.location.origin;
   const sampleToken = newToken || 'ask_在下方生成你的令牌';
@@ -301,7 +303,20 @@ export default function AgentHub({ session, notify }) {
     catch (error) { setDraftError(error); }
     finally { setDraftsLoading(false); }
   }
-  useEffect(() => { if (enabled) loadTokens(); }, [enabled]);
+  async function loadSettings() {
+    try { const data = await api('/api/agent/settings'); setAutoReview(data.autoReviewNewPr === true); }
+    catch { setAutoReview(false); }
+  }
+  async function toggleAutoReview(next) {
+    setAutoReviewBusy(true);
+    try {
+      const data = await api('/api/agent/settings', { method: 'PUT', body: { autoReviewNewPr: next } });
+      setAutoReview(data.autoReviewNewPr === true);
+      notify?.(data.autoReviewNewPr ? '已开启新 PR 自动检视' : '已关闭新 PR 自动检视');
+    } catch (error) { notify?.(error.message, 'error'); }
+    finally { setAutoReviewBusy(false); }
+  }
+  useEffect(() => { if (enabled) { loadTokens(); loadSettings(); } }, [enabled]);
   useEffect(() => { if (enabled && tab === 'tasks') loadDrafts(); }, [enabled, tab]);
 
   async function createToken(event) {
@@ -408,6 +423,14 @@ export default function AgentHub({ session, notify }) {
         <Snippet title={`${client.label} 配置`} code={snippet} notify={notify} />
         <p className="agent-muted">以上片段已填入当前站点地址；把令牌替换成你刚生成的即可。字段名以客户端当前版本为准，若客户端使用不同的配置键（如 <code>servers</code> / <code>context_servers</code>），按它的 MCP 导入流程粘贴命令与 env。</p>
         <p className="agent-muted">Windows 首次使用 npx 若报 <code>ENOENT ... \AppData\Roaming\npm</code>，先执行 <code>mkdir "%APPDATA%\npm"</code>，再重启 MCP 服务。</p>
+      </section>
+
+      <section className="panel agent-panel">
+        <div className="panel-title-row"><div><h2><Bell size={18} />新 PR 自动检视</h2><p>开启后，仓库每出现一个新的开放 PR，平台会自动为你创建一个 PR 检视任务，等待你接入的 Agent 领取。默认关闭，需要你手动开启。</p></div><Badge tone={autoReview ? 'teal' : 'neutral'}>{autoReview ? '已开启' : '未开启'}</Badge></div>
+        <label className="agent-auto-review">
+          <input type="checkbox" checked={autoReview === true} disabled={autoReviewBusy || autoReview === null} onChange={event => toggleAutoReview(event.target.checked)} />
+          <span><strong>为我的 Agent 自动创建新 PR 检视任务</strong><small>只对开启后新同步到的开放 PR 生效：已有 PR 和首次基线同步不会补建；同一 PR 只会创建一个活跃任务，队列中的任务等你接入的 Agent 领取。</small></span>
+        </label>
       </section>
 
       <section className="panel agent-panel">
