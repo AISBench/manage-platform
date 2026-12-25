@@ -73,22 +73,22 @@ export function parseIssueTemplates(files) {
   return templates;
 }
 
-export async function getIssueTemplates(db, config, { force = false, fetchImpl = fetch, token } = {}) {
-  const key = `issueTemplates:${config.repo}`;
+export async function getIssueTemplates(db, config, { force = false, fetchImpl = fetch, token, repo = config.repo } = {}) {
+  const key = `issueTemplates:${repo}`;
   const cached = getSetting(db, key, null);
   if (!force && cached && Array.isArray(cached.templates) && cached.templates.length
     && Date.now() - Date.parse(cached.fetchedAt || '') < CACHE_TTL_MS) {
     return cached;
   }
   if (config.demo) {
-    return { repo: config.repo, fetchedAt: new Date().toISOString(), source: 'demo', templates: DEMO_TEMPLATES };
+    return { repo, fetchedAt: new Date().toISOString(), source: 'demo', templates: DEMO_TEMPLATES };
   }
-  const files = await fetchIssueTemplateFiles({ repo: config.repo, token: token ?? config.githubToken, fetchImpl });
+  const files = await fetchIssueTemplateFiles({ repo, token: token ?? config.githubToken, fetchImpl });
   const templates = parseIssueTemplates(files);
   if (!templates.length) {
     throw Object.assign(new Error('未读取到可用的 Issue 模板（请检查仓库 .github/ISSUE_TEMPLATE）'), { status: 502, code: 'ISSUE_TEMPLATES_UNAVAILABLE' });
   }
-  const payload = { repo: config.repo, fetchedAt: new Date().toISOString(), source: 'github', templates };
+  const payload = { repo, fetchedAt: new Date().toISOString(), source: 'github', templates };
   setSetting(db, key, payload);
   return payload;
 }

@@ -6,7 +6,7 @@ import AgentTaskInbox from './AgentTaskInbox.jsx';
 
 // Pick an open Issue and hand it to the member's Agent. Search reuses the
 // platform item index (number/title/labels) so selecting an Issue is one click.
-export default function IssuePicker({ notify, onCreated }) {
+export default function IssuePicker({ notify, onCreated, repo }) {
   const [query, setQuery] = useState('');
   const [items, setItems] = useState([]);
   const [busy, setBusy] = useState('');
@@ -16,6 +16,7 @@ export default function IssuePicker({ notify, onCreated }) {
   async function load() {
     try {
       const params = new URLSearchParams({ kind: 'issue', state: 'open', q: query });
+      if (repo) params.set('repo', repo);
       const data = await api(`/api/items?${params}`);
       setItems((data.items || []).slice(0, 12));
       setError(null);
@@ -24,7 +25,7 @@ export default function IssuePicker({ notify, onCreated }) {
   useEffect(() => {
     const timer = setTimeout(load, 250);
     return () => clearTimeout(timer);
-  }, [query]);
+  }, [query, repo]);
 
   async function create(item) {
     setBusy(item.id); setError(null);

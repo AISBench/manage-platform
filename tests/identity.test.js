@@ -28,11 +28,14 @@ test('CI permission denial remains unknown but rate-limit denial aborts entire s
   await assert.rejects(fetchRepositoryItems({repo:'AISBench/benchmark',fetchImpl:mock}),error=>error.status===403&&error.retryAt>Date.now());
 });
 
-test('a single-repository database refuses config changes that could mix GitHub item numbers',()=>{
+test('a database only accepts configured repositories and keeps the primary identity',()=>{
   const db=openDatabase(':memory:');
   try {
     createApp(configForTests(),{db});
-    assert.throws(()=>createApp(configForTests({repo:'other/project'}),{db}),/another GitHub repository/);
+    assert.throws(()=>createApp(configForTests({repo:'other/project',repos:['other/project']}),{db}),/another GitHub repository/);
+    assert.equal(getSetting(db,'repositoryIdentity'),'AISBench/benchmark');
+    // Listing the extra repository in GITHUB_REPOS opts the same database into multi-repo mode.
+    createApp(configForTests({repos:['AISBench/benchmark','other/project']}),{db});
     assert.equal(getSetting(db,'repositoryIdentity'),'AISBench/benchmark');
   } finally {db.close();}
 });

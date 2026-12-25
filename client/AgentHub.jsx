@@ -263,7 +263,7 @@ function Snippet({ title, code, notify }) {
   </div>;
 }
 
-export default function AgentHub({ session, notify }) {
+export default function AgentHub({ session, notify, repo }) {
   const enabled = session?.features?.agentAccessEnabled !== false;
   const configured = session?.agentAdaptorConfigured !== false;
   const [tab, setTab] = useState(() => new URLSearchParams(window.location.search).get('tab') === 'tasks' ? 'tasks' : 'guide');
@@ -362,11 +362,11 @@ export default function AgentHub({ session, notify }) {
     {tab === 'issue' && <>
       <section className="panel agent-panel">
         <div className="panel-title-row"><div><h2><Plus size={18} />让 Agent 提 Issue</h2><p>描述问题或需求；Agent 先查重、核验合理性，再按仓库模板出草稿，你确认后才创建。</p></div></div>
-        <IssueCreate notify={notify} />
+        <IssueCreate notify={notify} repo={repo} />
       </section>
       <section className="panel agent-panel">
         <div className="panel-title-row"><div><h2><Bot size={18} />选一个 Issue 让 Agent 提 PR</h2><p>选中开放的 Issue 后生成提 PR 任务；Agent 在本机按 aisbench-devflow 开发与验证，用你的身份开 PR。</p></div></div>
-        <IssuePicker notify={notify} />
+        <IssuePicker notify={notify} repo={repo} />
       </section>
     </>}
 

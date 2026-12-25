@@ -68,6 +68,6 @@ export function LabelEditor({ item, catalog, canEdit, reason, onSaved, notify })
   </>;
 }
 
-export function useLabelCatalog(revision = 0) {
-  return useResource('/api/labels', revision);
+export function useLabelCatalog(revision = 0, repo = '') {
+  return useResource(`/api/labels${repo ? `?repo=${encodeURIComponent(repo)}` : ''}`, `${revision}:${repo}`);
 }
