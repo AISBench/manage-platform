@@ -34,7 +34,7 @@ test('versioned additive migration retains all original row data and reopens ide
   old.prepare('INSERT INTO items(id,number,data,workflow,owner,priority,due_at) VALUES (?,?,?,?,?,?,?)').run('legacy', 9, '{"title":"Legacy edit"}', 'blocked', 'alice', 'high', '2030-01-01');
   old.prepare('INSERT INTO settings(key,value) VALUES (?,?)').run('custom', JSON.stringify({ keep: true })); old.close();
   let db = openDatabase(filename);
-  assert.deepEqual(db.prepare('SELECT version FROM schema_migrations ORDER BY version').all().map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]);
+  assert.deepEqual(db.prepare('SELECT version FROM schema_migrations ORDER BY version').all().map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]);
   assert.ok(db.prepare('PRAGMA table_info(members)').all().some(column => column.name === 'avatar_url'), 'schema v4 adds the member avatar column');
   assert.ok(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='item_messages'").get(), 'schema v5 adds the conversation tables');
   assert.ok(db.prepare('PRAGMA table_info(item_messages)').all().some(column => column.name === 'diff_hunk'), 'schema v6 stores review diff hunks');
@@ -58,11 +58,32 @@ test('versioned additive migration retains all original row data and reopens ide
   }
   const user = db.prepare('SELECT * FROM users').get(); assert.equal(user.name, 'Edited local name'); assert.equal(user.feishu_open_id, 'sensitive-open-id'); assert.equal(user.member_id, null);
   const item = db.prepare('SELECT * FROM items').get(); assert.equal(item.workflow, 'blocked'); assert.equal(item.data, '{"title":"Legacy edit"}'); assert.equal(item.priority, 'high'); assert.equal(item.due_at, '2030-01-01'); assert.equal(item.version, 1);
+  assert.equal(item.repository_id, 'AISBench/benchmark', 'schema v18 backfills legacy items with the primary repository');
+  assert.ok(db.prepare('PRAGMA table_info(repository_labels)').all().some(column => column.name === 'repo'), 'schema v18 scopes label catalogues per repository');
+  db.prepare("INSERT INTO items(id,number,data,repository_id) VALUES ('github:other:9',9,'{\"title\":\"Other\"}','AISBench/other')").run();
+  assert.throws(() => db.prepare("INSERT INTO items(id,number,data,repository_id) VALUES ('github:dup:9',9,'{}','AISBench/other')").run());
   assert.equal(getSetting(db, 'membershipInitialized', false), false); assert.deepEqual(getSetting(db, 'custom'), { keep: true });
   assert.equal(db.prepare('PRAGMA foreign_keys').get().foreign_keys, 1);
   const before = snapshot(db); db.close(); db = openDatabase(filename);
-  assert.equal(snapshot(db), before); assert.equal(db.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get().n, 17);
+  assert.equal(snapshot(db), before); assert.equal(db.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get().n, 18);
   assert.throws(() => db.prepare("INSERT INTO users(id,login,member_id) VALUES ('2','bob','missing')").run());
+  db.close();
+});
+
+test('schema v18 self-heals a stale version marker that lacks the multi-repo tables', t => {
+  const filename = path.join(directory(t), 'stale-v18.sqlite');
+  let db = openDatabase(filename);
+  db.prepare("INSERT INTO settings(key,value) VALUES ('repositoryIdentity', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify('AISBench/benchmark'));
+  db.close();
+  // An older experiment recorded version 18 without rebuilding repository_labels.
+  const raw = new DatabaseSync(filename);
+  raw.exec(`DROP TABLE repository_labels;
+    CREATE TABLE repository_labels (name TEXT PRIMARY KEY COLLATE NOCASE, color TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL);
+    INSERT INTO repository_labels(name,color,description,updated_at) VALUES ('bug','d73a4a','','2026-01-01');`);
+  raw.close();
+  db = openDatabase(filename);
+  assert.ok(db.prepare("SELECT name FROM pragma_table_info('repository_labels')").all().some(column => column.name === 'repo'), 'v18 rebuilds the label table even though version 18 was already recorded');
+  assert.deepEqual(db.prepare('SELECT repo,name,color FROM repository_labels').all().map(row => [row.repo, row.name, row.color]), [['AISBench/benchmark', 'bug', 'd73a4a']]);
   db.close();
 });
 

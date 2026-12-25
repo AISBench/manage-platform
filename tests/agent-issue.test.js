@@ -91,7 +91,7 @@ async function setup(t, { searchItems = [], onCreate } = {}) {
   const fixture = await httpFixture(t, { config: { tokenEncryptionKey: TEST_KEY }, fetchImpl });
   const member = addTestMember(fixture.db, { githubId: '501', login: 'alice' });
   for (const label of ['bug', '待处理']) {
-    fixture.db.prepare('INSERT OR REPLACE INTO repository_labels(name,color,description,updated_at) VALUES (?,?,?,?)').run(label, 'ff0000', '', new Date().toISOString());
+    fixture.db.prepare('INSERT OR REPLACE INTO repository_labels(repo,name,color,description,updated_at) VALUES (?,?,?,?,?)').run('AISBench/benchmark', label, 'ff0000', '', new Date().toISOString());
   }
   const session = fixture.client(member.id);
   await session.request('/api/session');

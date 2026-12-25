@@ -222,7 +222,7 @@ function upsertEvent(db, itemId, event) {
 }
 
 export function parseItem(row) {
-  try { return { ...JSON.parse(row.data), id: row.id, workflow: row.workflow, ownerMemberId: row.owner_member_id, priority: row.priority, dueAt: row.due_at, version: row.version ?? 1, needsReview: !!row.needs_review }; }
+  try { return { ...JSON.parse(row.data), id: row.id, repo: row.repository_id || null, workflow: row.workflow, ownerMemberId: row.owner_member_id, priority: row.priority, dueAt: row.due_at, version: row.version ?? 1, needsReview: !!row.needs_review }; }
   catch { return null; }
 }
 function itemRow(db, id) {
@@ -266,25 +266,26 @@ export function categorizeTimeline(raw) {
 export async function syncItemConversation(db, config, itemId, { force = false, fetchImpl = fetch } = {}) {
   const item = itemRow(db, itemId);
   if (config.demo) return { skipped: true, item, demo: true };
+  const repo = item.repo || config.repo;
   const sync = db.prepare('SELECT * FROM item_conversation_sync WHERE item_id=?').get(item.id);
   const hadBaseline = !!sync?.messages_synced_at;
   const messagesAt = sync?.messages_synced_at ? Date.parse(sync.messages_synced_at) : 0;
   if (!force && Number.isFinite(messagesAt) && Date.now() - messagesAt < TTL_MS) return { skipped: true, item };
   const token = config.githubToken || '';
   const tasks = [
-    fetchIssueComments({ repo: config.repo, number: item.number, token, fetchImpl }),
-    fetchIssueTimeline({ repo: config.repo, number: item.number, token, fetchImpl }),
+    fetchIssueComments({ repo, number: item.number, token, fetchImpl }),
+    fetchIssueTimeline({ repo, number: item.number, token, fetchImpl }),
   ];
   if (item.kind === 'pr') {
-    tasks.push(fetchPullReviews({ repo: config.repo, number: item.number, token, fetchImpl }));
-    tasks.push(fetchPullReviewComments({ repo: config.repo, number: item.number, token, fetchImpl }));
+    tasks.push(fetchPullReviews({ repo, number: item.number, token, fetchImpl }));
+    tasks.push(fetchPullReviewComments({ repo, number: item.number, token, fetchImpl }));
   }
   const [comments, timeline, reviews = [], reviewComments = []] = await Promise.all(tasks);
   // Resolution state is GraphQL-only and optional; a failure must not block sync.
   const threadResolution = new Map();
   if (item.kind === 'pr' && token) {
     try {
-      for (const thread of await fetchPullReviewThreads({ repo: config.repo, number: item.number, token, fetchImpl })) {
+      for (const thread of await fetchPullReviewThreads({ repo, number: item.number, token, fetchImpl })) {
         for (const commentId of thread.commentIds) threadResolution.set(String(commentId), { threadId: thread.id, isResolved: thread.isResolved });
       }
     } catch { /* resolution is best-effort; cached flags remain unchanged */ }
@@ -295,25 +296,25 @@ export async function syncItemConversation(db, config, itemId, { force = false, 
   let remoteItem = null;
   if (item.kind === 'pr') {
     try {
-      const detail = await fetchPullRequestDetail({ repo: config.repo, number: item.number, token, fetchImpl });
+      const detail = await fetchPullRequestDetail({ repo, number: item.number, token, fetchImpl });
       if (!headSha && typeof detail.head?.sha === 'string') headSha = detail.head.sha;
       try {
-        remoteItem = normalizeIssue(detail, detail);
+        remoteItem = normalizeIssue(detail, detail, { repo, primaryRepo: config.repo });
         if (detail.merged === true) remoteItem.merged = true;
       } catch { /* an unexpected payload must not break conversation sync */ }
     } catch { /* state, labels and CI refresh are best-effort; conversation still syncs */ }
     try {
       if (headSha) {
         const [runs, statuses] = await Promise.all([
-          fetchPullCheckRuns({ repo: config.repo, ref: headSha, token, fetchImpl }).catch(() => []),
-          fetchCommitStatuses({ repo: config.repo, ref: headSha, token, fetchImpl }).catch(() => []),
+          fetchPullCheckRuns({ repo, ref: headSha, token, fetchImpl }).catch(() => []),
+          fetchCommitStatuses({ repo, ref: headSha, token, fetchImpl }).catch(() => []),
         ]);
         ciEvents = dedupeCIEvents(item, runs, statuses);
       }
     } catch { /* CI is best-effort; conversation still syncs */ }
   } else {
     try {
-      remoteItem = normalizeIssue(await fetchIssueDetail({ repo: config.repo, number: item.number, token, fetchImpl }));
+      remoteItem = normalizeIssue(await fetchIssueDetail({ repo, number: item.number, token, fetchImpl }), null, { repo, primaryRepo: config.repo });
     } catch { /* state and labels refresh are best-effort; conversation still syncs */ }
   }
 
@@ -476,7 +477,7 @@ export function listConversation(db, config, itemId, memberId, { before = '', li
   const operations = db.prepare("SELECT * FROM item_events WHERE item_id=? AND category='operation' ORDER BY occurred_at DESC LIMIT 200").all(item.id);
   const sync = db.prepare('SELECT * FROM item_conversation_sync WHERE item_id=?').get(item.id);
   return {
-    item: { id: item.id, number: item.number, kind: item.kind, title: item.title, body: item.body, state: item.state, url: item.url, author: item.author, createdAt: item.createdAt, updatedAt: item.updatedAt, labels: item.labels || [], assignees: item.assignees || [], reviewers: item.reviewers || [], headSha: item.headSha || null, mergeableState: item.mergeableState || null, draft: !!item.draft, ownerMemberId: item.ownerMemberId || null, owner: item.owner || null, workflow: item.workflow, priority: item.priority, dueAt: item.dueAt, version: item.version, needsReview: !!item.needsReview },
+    item: { id: item.id, repo: item.repo || null, number: item.number, kind: item.kind, title: item.title, body: item.body, state: item.state, url: item.url, author: item.author, createdAt: item.createdAt, updatedAt: item.updatedAt, labels: item.labels || [], assignees: item.assignees || [], reviewers: item.reviewers || [], headSha: item.headSha || null, mergeableState: item.mergeableState || null, draft: !!item.draft, ownerMemberId: item.ownerMemberId || null, owner: item.owner || null, workflow: item.workflow, priority: item.priority, dueAt: item.dueAt, version: item.version, needsReview: !!item.needsReview },
     messages,
     events: {
       ci: ci.map(eventView),
@@ -503,6 +504,7 @@ export async function postPlatformMessage(db, config, { member, itemId, body, cl
   if (typeof body !== 'string' || !body.trim() || body.length > bodyLimit || body.includes('\u0000')) throw fail(400, '消息内容无效', 'INVALID_INPUT');
   const item = itemRow(db, itemId);
   if (item.state !== 'open') throw fail(409, '只在开放事项中发言', 'ITEM_CLOSED');
+  const repo = item.repo || config.repo;
   const reviewCommentId = replyTo && replyTo.kind === 'review_comment' ? String(replyTo.github_comment_id || '').replace(/^review_comment:/, '') : '';
   let replyKey = '';
   let remoteBody = body.trim();
@@ -546,9 +548,9 @@ export async function postPlatformMessage(db, config, { member, itemId, body, cl
   try {
     const created = replyTo
       ? reviewCommentId
-        ? await createPullReviewCommentReply({ repo: config.repo, number: item.number, commentId: reviewCommentId, token, body: remoteBody, fetchImpl })
-        : await createIssueComment({ repo: config.repo, number: item.number, token, body: remoteBody, fetchImpl })
-      : await createIssueComment({ repo: config.repo, number: item.number, token, body: remoteBody, fetchImpl });
+        ? await createPullReviewCommentReply({ repo, number: item.number, commentId: reviewCommentId, token, body: remoteBody, fetchImpl })
+        : await createIssueComment({ repo, number: item.number, token, body: remoteBody, fetchImpl })
+      : await createIssueComment({ repo, number: item.number, token, body: remoteBody, fetchImpl });
     const remoteKey = reviewCommentId ? `review_comment:${created.id}` : `comment:${created.id}`;
     db.prepare('UPDATE item_messages SET github_comment_id=?,url=?,created_at=?,updated_at=?,delivery_status=? WHERE id=?')
       .run(remoteKey, created.html_url, created.created_at, created.created_at, 'synced', id);
@@ -568,6 +570,7 @@ export async function postPlatformReview(db, config, { member, itemId, body, com
   const item = itemRow(db, itemId);
   if (item.kind !== 'pr') throw fail(400, '只有 PR 可以提交行内检视', 'INVALID_REVIEW_TARGET');
   if (item.state !== 'open') throw fail(409, '只在开放 PR 中检视', 'ITEM_CLOSED');
+  const repo = item.repo || config.repo;
   if (!Array.isArray(comments) || comments.length < 1 || comments.length > 20) throw fail(400, '至少需要一条行内意见', 'INVALID_REVIEW_COMMENTS');
   const demo = config.demo;
   const token = demo ? null : getGitHubToken(db, member.id, config);
@@ -580,7 +583,7 @@ export async function postPlatformReview(db, config, { member, itemId, body, com
   syncMentions(db, id, body);
   if (demo) return db.prepare(`SELECT m.*,mem.display_name AS member_name,mem.github_login AS member_login,mem.avatar_url AS member_avatar FROM item_messages m LEFT JOIN members mem ON mem.id=m.author_member_id WHERE m.id=?`).get(id);
   try {
-    const created = await createPullRequestReview({ repo: config.repo, number: item.number, token, body, comments, fetchImpl });
+    const created = await createPullRequestReview({ repo, number: item.number, token, body, comments, fetchImpl });
     db.prepare('UPDATE item_messages SET github_comment_id=?,url=?,state=?,delivery_status=? WHERE id=?')
       .run(`review:${created.id}`, created.html_url, created.state || 'COMMENTED', 'synced', id);
     markGitHubTokenVerified(db, member.id);
@@ -657,6 +660,8 @@ const RERUN_MESSAGES = {
 // "全量重试" maps to GitHub's rerun endpoint, which re-runs every job of the
 // workflow run represented by this check run.
 export async function rerunItemCI(db, config, { member, itemId, eventId, fetchImpl = fetch }) {
+  const item = itemRow(db, itemId);
+  const repo = item.repo || config.repo;
   const event = db.prepare("SELECT * FROM item_events WHERE id=? AND item_id=? AND category='ci'").get(eventId, itemId);
   if (!event) throw fail(404, 'CI 状态不存在', 'NOT_FOUND');
   let detail = {};
@@ -676,12 +681,12 @@ export async function rerunItemCI(db, config, { member, itemId, eventId, fetchIm
   let token = memberToken || serverToken;
   try {
     try {
-      await rerunGitHubWorkflow({ repo: config.repo, runId, token, fetchImpl });
+      await rerunGitHubWorkflow({ repo, runId, token, fetchImpl });
     } catch (error) {
       if (source === 'member' && error.code === 'GITHUB_ORG_RESTRICTED' && serverToken) {
         source = 'server';
         token = serverToken;
-        await rerunGitHubWorkflow({ repo: config.repo, runId, token, fetchImpl });
+        await rerunGitHubWorkflow({ repo, runId, token, fetchImpl });
       } else throw error;
     }
   } catch (error) {
@@ -734,7 +739,11 @@ function webhookOperation(payload, event, delivery) {
 export function upsertFromWebhook(db, payload, event, delivery) {
   const number = payload.issue?.number || payload.pull_request?.number || payload.check_run?.pull_requests?.[0]?.number;
   if (!Number.isSafeInteger(number)) return false;
-  const row = db.prepare('SELECT * FROM items WHERE number=?').get(number);
+  const repo = typeof payload.repository?.full_name === 'string' ? payload.repository.full_name : '';
+  const exact = repo ? db.prepare('SELECT * FROM items WHERE number=? AND lower(repository_id)=lower(?)').get(number, repo) : null;
+  const row = exact || (repo
+    ? db.prepare('SELECT * FROM items WHERE number=? AND repository_id IS NULL').get(number)
+    : db.prepare('SELECT * FROM items WHERE number=?').get(number));
   if (!row) return false;
   const item = parseItem(row);
   if (!item) return false;

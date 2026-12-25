@@ -6,7 +6,7 @@ import AgentTaskInbox from './AgentTaskInbox.jsx';
 // Ask the member's own Agent to draft an Issue. Publishing stays a human step:
 // the Agent only produces a draft here, and the Issue is created from the
 // review panel below (or from the Agent task tab).
-export default function IssueCreate({ notify }) {
+export default function IssueCreate({ notify, repo }) {
   const [templates, setTemplates] = useState([]);
   const [templateId, setTemplateId] = useState('');
   const [requirement, setRequirement] = useState('');
@@ -15,8 +15,8 @@ export default function IssueCreate({ notify }) {
   const [reloadKey, setReloadKey] = useState(0);
 
   useEffect(() => {
-    api('/api/issue-templates').then(data => setTemplates(data.templates || [])).catch(setError);
-  }, []);
+    api(`/api/issue-templates${repo ? `?repo=${encodeURIComponent(repo)}` : ''}`).then(data => setTemplates(data.templates || [])).catch(setError);
+  }, [repo]);
 
   async function submit(event) {
     event.preventDefault();
@@ -24,6 +24,7 @@ export default function IssueCreate({ notify }) {
     setBusy(true); setError(null);
     try {
       const body = { requirement: requirement.trim(), clientRequestId: crypto.randomUUID() };
+      if (repo) body.repo = repo;
       if (templateId) body.templateId = templateId;
       const result = await api('/api/agent/issue-tasks', { method: 'POST', body });
       setRequirement('');
