@@ -31,11 +31,18 @@ export function openDatabase(filename) {
     // before BEGIN and restore it after the migration commits.
     db.exec('CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)');
     const pendingV17 = !db.prepare('SELECT 1 FROM schema_migrations WHERE version=17').get();
-    if (pendingV17) db.exec('PRAGMA foreign_keys=OFF');
+    // v18 rebuilds items and repository_labels, so foreign keys must be off
+    // while the tables are swapped. Re-check the real schema: older experiments
+    // left a version row behind without the v18 tables, and that must self-heal.
+    const itemsSqlBefore = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='items'").get()?.sql || '';
+    const labelsMigrated = !!db.prepare("SELECT 1 FROM pragma_table_info('repository_labels') WHERE name='repo'").get();
+    const itemsMigrated = itemsSqlBefore !== '' && !/number\s+INTEGER\s+UNIQUE/i.test(itemsSqlBefore);
+    const pendingV18 = !db.prepare('SELECT 1 FROM schema_migrations WHERE version=18').get() || !labelsMigrated || !itemsMigrated;
+    if (pendingV17 || pendingV18) db.exec('PRAGMA foreign_keys=OFF');
     db.exec('BEGIN IMMEDIATE');
     try {
       const applied = new Set(db.prepare('SELECT version FROM schema_migrations').all().map(row => row.version));
-      if ([...applied].some(version => version > 17)) throw new Error('Database schema is newer than this application');
+      if ([...applied].some(version => version > 18)) throw new Error('Database schema is newer than this application');
       if (!applied.has(1)) {
         db.exec(legacySchema);
         db.prepare('INSERT INTO schema_migrations VALUES (?,?)').run(1, new Date().toISOString());
@@ -345,11 +352,62 @@ export function openDatabase(filename) {
         if (db.prepare('PRAGMA foreign_key_check').all().length) throw new Error('Foreign key check failed after schema v17');
         db.prepare('INSERT INTO schema_migrations VALUES (?,?)').run(17, new Date().toISOString());
       }
+      if (!applied.has(18) || pendingV18) {
+        // Multiple GitHub repositories share one database: item numbers are only
+        // unique per repository, and label catalogues are repository-scoped.
+        const identityRow = db.prepare("SELECT value FROM settings WHERE key='repositoryIdentity'").get();
+        let defaultRepo = 'AISBench/benchmark';
+        try {
+          const parsed = identityRow ? JSON.parse(identityRow.value) : null;
+          const first = Array.isArray(parsed) ? parsed[0] : parsed;
+          if (typeof first === 'string' && first) defaultRepo = first;
+        } catch { /* fall back to the AISBench primary repository */ }
+        const currentItemsSql = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='items'").get()?.sql || '';
+        if (/number\s+INTEGER\s+UNIQUE/i.test(currentItemsSql)) {
+          db.exec(`CREATE TABLE items_v18 (
+            id TEXT PRIMARY KEY,
+            number INTEGER NOT NULL,
+            data TEXT NOT NULL,
+            workflow TEXT NOT NULL DEFAULT 'todo',
+            owner TEXT,
+            priority TEXT NOT NULL DEFAULT 'normal',
+            due_at TEXT,
+            owner_member_id TEXT REFERENCES members(id),
+            version INTEGER NOT NULL DEFAULT 1,
+            needs_review INTEGER NOT NULL DEFAULT 0,
+            legacy_owner_unresolved INTEGER NOT NULL DEFAULT 0,
+            repository_id TEXT);`);
+          db.prepare(`INSERT INTO items_v18(id,number,data,workflow,owner,priority,due_at,owner_member_id,version,needs_review,legacy_owner_unresolved,repository_id)
+            SELECT id,number,data,workflow,owner,priority,due_at,owner_member_id,version,needs_review,legacy_owner_unresolved,COALESCE(repository_id,?) FROM items`).run(defaultRepo);
+          db.exec(`DROP TABLE items;
+            ALTER TABLE items_v18 RENAME TO items;
+            CREATE UNIQUE INDEX IF NOT EXISTS items_repo_number ON items(repository_id,number);
+            CREATE INDEX IF NOT EXISTS items_repository ON items(repository_id);`);
+        } else {
+          db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS items_repo_number ON items(repository_id,number);
+            CREATE INDEX IF NOT EXISTS items_repository ON items(repository_id);`);
+        }
+        if (!db.prepare("SELECT 1 FROM pragma_table_info('repository_labels') WHERE name='repo'").get()) {
+          db.exec(`CREATE TABLE repository_labels_v18 (
+            repo TEXT NOT NULL,
+            name TEXT NOT NULL COLLATE NOCASE,
+            color TEXT NOT NULL DEFAULT '',
+            description TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY(repo,name));`);
+          db.prepare(`INSERT INTO repository_labels_v18(repo,name,color,description,updated_at)
+            SELECT ?,name,color,description,updated_at FROM repository_labels`).run(defaultRepo);
+          db.exec(`DROP TABLE repository_labels;
+            ALTER TABLE repository_labels_v18 RENAME TO repository_labels;`);
+        }
+        if (db.prepare('PRAGMA foreign_key_check').all().length) throw new Error('Foreign key check failed after schema v18');
+        db.prepare('INSERT OR IGNORE INTO schema_migrations VALUES (?,?)').run(18, new Date().toISOString());
+      }
       db.prepare("INSERT OR IGNORE INTO settings(key,value) VALUES ('accessPolicy', ?)").run(JSON.stringify({ publicOverviewEnabled: false, version: 1 }));
       db.prepare("INSERT OR IGNORE INTO settings(key,value) VALUES ('rules', ?)").run(JSON.stringify({ enabled: false, staleHours: 48, reminderCooldownHours: 24 }));
       db.exec('COMMIT');
     } catch (error) { db.exec('ROLLBACK'); throw error; }
-    if (pendingV17) db.exec('PRAGMA foreign_keys=ON');
+    if (pendingV17 || pendingV18) db.exec('PRAGMA foreign_keys=ON');
     return db;
   } catch (error) { db.close(); throw error; }
 }
@@ -390,7 +448,7 @@ export function serializeItem(row, rules = { staleHours: 48 }, now = Date.now(),
     else if (!context.feishuVerified) ownerIssue = 'needs_confirmation';
     else if (!context.notificationsEnabled) ownerIssue = 'notifications_disabled';
   }
-  return { ...data, id: row.id, authorId: data.authorId == null ? null : String(data.authorId), assigneeIds: Array.isArray(data.assigneeIds) ? data.assigneeIds.map(String) : [], reviewerIds: Array.isArray(data.reviewerIds) ? data.reviewerIds.map(String) : [],
+  return { ...data, id: row.id, repo: row.repository_id || null, authorId: data.authorId == null ? null : String(data.authorId), assigneeIds: Array.isArray(data.assigneeIds) ? data.assigneeIds.map(String) : [], reviewerIds: Array.isArray(data.reviewerIds) ? data.reviewerIds.map(String) : [],
     workflow: row.workflow, ownerMemberId, owner: ownerMemberId ? context.ownerLogin || null : row.owner || null,
     ownerName: context.ownerName || (ownerMemberId ? context.ownerLogin : row.owner) || '', ownerStatus: context.ownerStatus || null,
     ownerReachable: !!ownerMemberId && !ownerIssue, ownerIssue, module: context.module || '',
@@ -455,15 +513,15 @@ export function seedDemo(db, repo) {
       if (upgrading) db.prepare('UPDATE users SET member_id=? WHERE id=? AND login=? COLLATE NOCASE AND member_id IS NULL').run(memberId, userId, login);
     }
     for (const [name, color] of demoLabels) {
-      db.prepare('INSERT OR IGNORE INTO repository_labels(name,color,description,updated_at) VALUES (?,?,?,?)').run(name, color, '', now);
+      db.prepare('INSERT OR IGNORE INTO repository_labels(repo,name,color,description,updated_at) VALUES (?,?,?,?,?)').run(repo, name, color, '', now);
     }
     let inserted = 0;
     examples.forEach(([kind, title, author, reviewers, labels, hours, ciStatus], index) => {
       const number = 9000 + index;
       const item = { id: `github:${number}`, number, kind, title, body: '这是本地演示数据，不对应真实 GitHub 事务。可在平台内调整负责人、优先级和处理进度。', url: `https://github.com/${repo}`, state: index === 7 ? 'closed' : 'open', author, assignees: index % 2 ? ['demo-maintainer'] : [], reviewers, labels, updatedAt: ago(hours), createdAt: ago(hours + 30), ciStatus };
       item.authorId = ids[author]; item.assigneeIds = item.assignees.map(login => ids[login]); item.reviewerIds = reviewers.map(login => ids[login]);
-      inserted += Number(db.prepare('INSERT OR IGNORE INTO items(id,number,data,workflow,owner,owner_member_id,priority) VALUES (?,?,?,?,?,?,?)')
-        .run(item.id, number, JSON.stringify(item), index === 7 ? 'done' : index === 2 ? 'blocked' : index === 0 ? 'in_progress' : 'todo', index % 2 ? 'demo-maintainer' : null, index % 2 ? 'demo-admin' : null, index === 2 ? 'high' : 'normal').changes);
+      inserted += Number(db.prepare('INSERT OR IGNORE INTO items(id,number,data,workflow,owner,owner_member_id,priority,repository_id) VALUES (?,?,?,?,?,?,?,?)')
+        .run(item.id, number, JSON.stringify(item), index === 7 ? 'done' : index === 2 ? 'blocked' : index === 0 ? 'in_progress' : 'todo', index % 2 ? 'demo-maintainer' : null, index % 2 ? 'demo-admin' : null, index === 2 ? 'high' : 'normal', repo).changes);
       if (upgrading) {
         const existing = db.prepare('SELECT * FROM items WHERE id=? AND number=?').get(item.id, number);
         if (!existing) return;

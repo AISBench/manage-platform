@@ -60,7 +60,7 @@ test('item search returns lightweight references for the # picker', async t => {
   const result = await c.request('/api/items/search?q=9000');
   assert.equal(result.status, 200);
   assert.ok(result.data.items.some(item => item.number === 9000));
-  assert.deepEqual(Object.keys(result.data.items[0]).sort(), ['id', 'kind', 'number', 'state', 'title'], 'search results never include bodies');
+  assert.deepEqual(Object.keys(result.data.items[0]).sort(), ['id', 'kind', 'number', 'repo', 'state', 'title'], 'search results never include bodies');
   const empty = await c.request('/api/items/search?q=');
   assert.equal(empty.status, 200);
   assert.ok(empty.data.items.length <= 8);

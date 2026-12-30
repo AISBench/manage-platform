@@ -60,9 +60,9 @@ Public reason: disabled / unverified / private / expired / no_snapshot / ready. 
 
 | Method and route | Request / response |
 | --- | --- |
-| GET /api/dashboard | `{stats:{openIssues,openPRs,overdue,myTasks,unassigned,ownerIssues,needsReview,unreadMessages,mentions,bugIssues,featureIssues,rfcIssues},items,activity,lastSync,syncError}`; `bugIssues`/`featureIssues`/`rfcIssues` count open issues carrying the `bug`/`feature`/`RFC` label |
-| GET /api/items | `{items}`; filters kind,state=open\|closed\|all,mine,q,ownerMemberId,unassigned,ownerIssue,needsReview,module,unread,mentions,label (case-insensitive exact label name),reviewRequested=me (open by default; only PRs whose `reviewerIds` contain the current member's fixed GitHub ID; other values return 400) |
-| GET /api/labels | `{labels:[{name,color,description}],canEdit,reason,permissions}`; `canEdit` mirrors the member's GitHub triage/write/admin role; `color` is the six-digit repository label colour |
+| GET /api/dashboard | `{repo,stats:{openIssues,openPRs,overdue,myTasks,unassigned,ownerIssues,needsReview,unreadMessages,mentions,bugIssues,featureIssues,rfcIssues},items,activity,lastSync,syncError}`; optional `repo` query scopes items and stats to one configured repository; `bugIssues`/`featureIssues`/`rfcIssues` count open issues carrying the `bug`/`feature`/`RFC` label |
+| GET /api/items | `{items}`; filters kind,state=open\|closed\|all,mine,q,ownerMemberId,unassigned,ownerIssue,needsReview,module,unread,mentions,label (case-insensitive exact label name),reviewRequested=me (open by default; only PRs whose `reviewerIds` contain the current member's fixed GitHub ID; other values return 400),repo (exact repository full name); each item carries `repo` |
+| GET /api/labels | `{repo,labels:[{name,color,description}],canEdit,reason,permissions}`; optional `repo` query (default primary) selects that repository's catalogue and GitHub permission; `canEdit` mirrors the member's GitHub triage/write/admin role; `color` is the six-digit repository label colour |
 | PUT /api/items/:id/labels | `{labels:[≤20 names]}` → `{item,labels}`; writes through to GitHub as the member and needs triage or above; 403 `GITHUB_WRITE_UNAUTHORIZED` / `GITHUB_LABEL_FORBIDDEN`, 422 `LABEL_UNKNOWN`; demo mode only edits local data |
 | PATCH /api/items/:id | `{version,workflow?,ownerMemberId?,priority?,dueAt?}` → `{item}`; related members edit local fields; owner changes require admin |
 | POST /api/items/:id/claim | `{version}` → `{item}`; active member, open/unassigned item, atomic no-steal |
@@ -86,12 +86,16 @@ platform-agent-adaptor integration is an optional bridge shared by custom Agents
 | POST /api/items/:id/read | `{messageIds:[≤50]}` → `{marked}`; own messages are not recorded |
 | GET /api/items/:id/messages/:messageId/reads | `{members:[{memberId,displayName,login,avatarUrl,readAt}]}`; active members only |
 | GET /api/items/unread | `{items:{itemId:{unread,mentions,lastMessageAt}},total,mentions}` |
-| GET /api/items/search | `{items:[{id,number,kind,title,state}]}`; query `q≤100`, at most 8 lightweight rows for the `#` reference picker; no bodies |
+| GET /api/items/search | `{items:[{id,repo,number,kind,title,state}]}`; query `q≤100`, optional `repo`, at most 8 lightweight rows for the `#` reference picker; no bodies |
 | POST /api/github/authorization/revoke | Delete the member's local GitHub write token; no GitHub-side revocation |
 
 `Message` DTO: `{id,source,kind,author:{memberId?,login,name,avatarUrl},body,createdAt,updatedAt,url,path,line,startLine?,side?,diffHunk?,reviewCommentId?,inReplyToId?,threadId?,state,threadResolved,canResolve,deliveryStatus,deliveryError,remoteDeleted,mentions:[{login,memberId?,isSelf}],readCount,readByMe}`. `threadResolved` mirrors the GraphQL review-thread state and `canResolve` is true only for inline comments of an unresolved thread whose thread id is cached. Inline review replies expose `inReplyToId` (parent GitHub review comment id) and `threadId` (GraphQL review thread node id) so the client can nest them under the original comment. Inline `review_comment` messages also carry `path`, `line`, `startLine`, `side` (`LEFT`/`RIGHT`), `diffHunk`, `reviewCommentId` (GitHub review comment id) and `url`. The platform builds the jump target as `<itemUrl>/changes#r<reviewCommentId>`, because GitHub resolves `#discussion_r<id>` on the PR root to the Conversation tab instead of Files changed. `Event` DTO: `{id,category,type,actor,summary,detail,occurredAt}`.
 
 `GET /api/items` and `/api/dashboard` add `unreadCount`, `mentionCount`, `lastMessageAt` per item and `stats.unreadMessages` / `stats.mentions`. Conversation writes require active member + Origin + CSRF and are rate limited; read receipts are platform-member-only and never infer GitHub-side readers.
+
+### Multiple repositories
+
+`GITHUB_REPOS` (comma or space separated) opts one instance into several repositories; `GITHUB_REPO` stays the primary repository and is always first. `GET /api/session` returns `repos` plus the primary `repo`. Items store `repository_id`, issue numbers are unique per repository (`schema v18`), and label catalogues are scoped by `repo`. The primary repository keeps the historical `github:<number>` id; other repositories use `github:<owner>:<name>:<number>`. Sync loops every configured repository; conversation, comment, reply, CI rerun, label writes, issue templates and Agent tasks use the item's own repository. Webhooks are accepted only for configured repositories and resolve items by `(repository, number)`. The public portal projects only the primary repository.
 
 ## Administrator membership
 

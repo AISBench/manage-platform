@@ -40,9 +40,11 @@ function pagination(query) {return {page:z.coerce.number().int().min(1).max(1000
 const iso=()=>new Date().toISOString();
 
 export function createApp(config,{db=openDatabase(config.dbPath),integrations={},fetchImpl=fetch}={}) {
+  const configuredRepos=Array.isArray(config.repos)&&config.repos.length?config.repos:[config.repo];
+  const repoForItem=item=>item?.repo||config.repo;
+  const repoParam=req=>{const raw=req.query?.repo;return typeof raw==='string'&&raw.trim()?raw.trim():'';};
   const repository=getSetting(db,'repositoryIdentity');
-  const previousRepositories=db.prepare('SELECT DISTINCT repository_id FROM items WHERE repository_id IS NOT NULL').all();
-  if((repository&&repository.toLowerCase()!==config.repo.toLowerCase())||previousRepositories.some(row=>row.repository_id.toLowerCase()!==config.repo.toLowerCase())) throw new Error('This database belongs to another GitHub repository; use a separate database instead of changing GITHUB_REPO');
+  if(repository&&!configuredRepos.some(repo=>repo.toLowerCase()===String(repository).toLowerCase())) throw new Error('This database belongs to another GitHub repository; add it to GITHUB_REPOS or use a separate database');
   if(!repository) setSetting(db,'repositoryIdentity',config.repo);
   if(config.demo) seedDemo(db,config.repo);
   db.exec("UPDATE notifications SET status='pending' WHERE status='sending'");
@@ -146,7 +148,7 @@ export function createApp(config,{db=openDatabase(config.dbPath),integrations={}
     let payload;try {payload=JSON.parse(req.body.toString('utf8'));} catch {throw fail(400,'无效 JSON');}
     if(!payload||typeof payload!=='object') throw fail(400,'无效事件对象');
     if(event==='ping') return res.json({ok:true});
-    if(payload.repository?.full_name?.toLowerCase()!==config.repo.toLowerCase()) return res.json({ok:true});
+    if(payload.repository?.full_name?.toLowerCase()!==config.repo.toLowerCase()&&!configuredRepos.some(repo=>repo.toLowerCase()===String(payload.repository?.full_name||'').toLowerCase())) return res.json({ok:true});
     if(payload.repository.private===true||payload.repository.visibility==='private') services.publicPortal.revoke('private');
     services.acceptWebhook(payload,delivery,event);res.status(202).json({ok:true});
   });
@@ -155,7 +157,7 @@ export function createApp(config,{db=openDatabase(config.dbPath),integrations={}
   app.use('/auth',rateLimit({windowMs:60000,limit:40}));
   app.get('/api/session',(req,res)=>{
     const policy=getAccessPolicy(db);
-    res.json({mode:req.user?'member':'guest',user:req.user || null,csrfToken:req.session?.csrf || null,demo:config.demo,githubConfigured:!!config.githubClientId,githubWriteConfigured:!!config.tokenEncryptionKey,githubOAuthScopes:config.githubOAuthScope,feishuConfigured:!!(config.feishuAppId&&config.feishuAppSecret),feishuOAuthConfigured:!!(config.feishuAppId&&config.feishuAppSecret),feishuWebhookConfigured:!!config.tokenEncryptionKey&&!config.demo,agentAdaptorConfigured:Boolean(config.agentAdaptorUrl&&config.agentAdaptorToken),repo:config.repo,features:{publicOverviewEnabled:policy.publicOverviewEnabled,conversationEnabled:true,agentAccessEnabled:config.agentEnabled,agentMcp:{command:config.agentMcpCommand,args:config.agentMcpArgs}}});
+    res.json({mode:req.user?'member':'guest',user:req.user || null,csrfToken:req.session?.csrf || null,demo:config.demo,githubConfigured:!!config.githubClientId,githubWriteConfigured:!!config.tokenEncryptionKey,githubOAuthScopes:config.githubOAuthScope,feishuConfigured:!!(config.feishuAppId&&config.feishuAppSecret),feishuOAuthConfigured:!!(config.feishuAppId&&config.feishuAppSecret),feishuWebhookConfigured:!!config.tokenEncryptionKey&&!config.demo,agentAdaptorConfigured:Boolean(config.agentAdaptorUrl&&config.agentAdaptorToken),repo:config.repo,repos:configuredRepos,features:{publicOverviewEnabled:policy.publicOverviewEnabled,conversationEnabled:true,agentAccessEnabled:config.agentEnabled,agentMcp:{command:config.agentMcpCommand,args:config.agentMcpArgs}}});
   });
   app.use('/api/public',rateLimit({windowMs:60000,limit:120}));
   // ---- Agent access: personal token routes (Bearer, no browser session) ----
@@ -179,18 +181,19 @@ export function createApp(config,{db=openDatabase(config.dbPath),integrations={}
   const agentItemContext=async (itemId,replyToMessageId='')=>{
     const item=allItems().find(entry=>entry.id===itemId);
     if(!item) return null;
+    const repo=repoForItem(item);
     const replyTo=agentReplyContext(item.id,replyToMessageId);
     const reviewTask=item.kind==='pr'&&!replyToMessageId;
-    if(item.kind!=='pr') return buildItemContext(db,item,{repo:config.repo,replyTo});
+    if(item.kind!=='pr') return buildItemContext(db,item,{repo,replyTo});
     // PR review needs the actual change. Fetch it read-only from GitHub on
     // demand; failure is surfaced to the Agent instead of silently reviewing
     // the title/comments only.
     try {
-      const files=await fetchPullRequestFiles({repo:config.repo,number:item.number,token:config.githubToken,fetchImpl});
-      return buildItemContext(db,item,{repo:config.repo,pullFiles:files,replyTo,reviewTask});
+      const files=await fetchPullRequestFiles({repo,number:item.number,token:config.githubToken,fetchImpl});
+      return buildItemContext(db,item,{repo,pullFiles:files,replyTo,reviewTask});
     } catch(error) {
       console.warn(`[agent-context] pull request files unavailable (#${item.number}, ${error?.status || error?.name || 'Error'})`);
-      return buildItemContext(db,item,{repo:config.repo,pullFiles:[],filesError:'暂时无法读取该 PR 的变更文件，请仅基于标题、正文、评论与知识库检视',replyTo,reviewTask});
+      return buildItemContext(db,item,{repo,pullFiles:[],filesError:'暂时无法读取该 PR 的变更文件，请仅基于标题、正文、评论与知识库检视',replyTo,reviewTask});
     }
   };
   function agentReplyContext(itemId,messageId) {
@@ -219,18 +222,18 @@ export function createApp(config,{db=openDatabase(config.dbPath),integrations={}
   }
   // ---- Agent write paths: issue drafting (human publishes) and PR results ----
   const issueSearchCache=new Map();
-  async function agentIssueSearch({query,state='open',label=''}) {
-    const cacheKey=`${query}|${state}|${label}`;
+  async function agentIssueSearch({query,state='open',label='',repo=config.repo}) {
+    const cacheKey=`${repo}|${query}|${state}|${label}`;
     const cached=issueSearchCache.get(cacheKey);
     if(cached&&Date.now()-cached.at<60000) return cached.items;
     let items;
     if(config.demo) {
       const needle=query.toLowerCase();
-      items=allItems().filter(item=>item.kind==='issue'&&(!label||(item.labels||[]).includes(label))&&(state==='all'||item.state===state)
+      items=allItems().filter(item=>item.kind==='issue'&&(!repo||!item.repo||item.repo.toLowerCase()===repo.toLowerCase())&&(!label||(item.labels||[]).includes(label))&&(state==='all'||item.state===state)
         &&(`${item.number} ${item.title}`.toLowerCase().includes(needle))).slice(0,10)
         .map(item=>({number:item.number,title:item.title||'',state:item.state||'',url:item.url||'',body:String(item.body||'').slice(0,4000),labels:item.labels||[],updatedAt:item.updatedAt||null}));
     } else {
-      items=await searchIssues({repo:config.repo,token:config.githubToken,query,state,labels:label?[label]:[],perPage:10,fetchImpl});
+      items=await searchIssues({repo,token:config.githubToken,query,state,labels:label?[label]:[],perPage:10,fetchImpl});
     }
     issueSearchCache.set(cacheKey,{at:Date.now(),items});
     if(issueSearchCache.size>200) issueSearchCache.delete(issueSearchCache.keys().next().value);
@@ -252,7 +255,7 @@ export function createApp(config,{db=openDatabase(config.dbPath),integrations={}
     }
     if(comments.length&&!config.demo) {
       let files;
-      try { files=await fetchPullRequestFiles({repo:config.repo,number:item.number,token:config.githubToken,fetchImpl}); }
+      try { files=await fetchPullRequestFiles({repo:repoForItem(item),number:item.number,token:config.githubToken,fetchImpl}); }
       catch { throw fail(502,'无法校验行内意见：读取 PR 文件失败，请稍后重试','REVIEW_FILES_UNAVAILABLE'); }
       const error=validateInlineComments(files,comments);
       if(error) throw fail(400,`行内意见定位无效：${error}`,'INLINE_COMMENT_INVALID');
@@ -266,15 +269,15 @@ export function createApp(config,{db=openDatabase(config.dbPath),integrations={}
     const picked=Object.fromEntries(Object.entries(payload&&typeof payload==='object'?payload:{}).filter(([key])=>allowed.includes(key)));
     const parsed=issueDraftSchema.safeParse({...picked,kind:'issue_create'});
     if(!parsed.success) throw fail(400,formatIssueDraftError(parsed.error));
-    const templates=await getIssueTemplates(db,config,{fetchImpl});
-    const repoLabels=listLabels(db).map(label=>label.name);
+    const templates=await getIssueTemplates(db,config,{fetchImpl,repo:task.repo||config.repo});
+    const repoLabels=listLabels(db,task.repo||config.repo).map(label=>label.name);
     const inspection=inspectIssueDraft(parsed.data,{templates:templates.templates,repoLabels});
     if(inspection.errors.length) throw fail(400,inspection.errors.join('；'),'ISSUE_DRAFT_INVALID');
     let duplicates=parsed.data.dedupe.candidates;
     if(!config.demo) {
       const found=[];
       for(const query of parsed.data.dedupe.queries.slice(0,3)) {
-        try { found.push(...await searchIssues({repo:config.repo,token:config.githubToken,query,state:'all',perPage:10,fetchImpl})); } catch { /* keep Agent evidence */ }
+        try { found.push(...await searchIssues({repo:task.repo||config.repo,token:config.githubToken,query,state:'all',perPage:10,fetchImpl})); } catch { /* keep Agent evidence */ }
       }
       const unique=[...new Map(found.map(item=>[item.number,item])).values()];
       if(unique.length) duplicates=attachDuplicateScores(parsed.data,inspection.template,unique);
@@ -290,7 +293,7 @@ export function createApp(config,{db=openDatabase(config.dbPath),integrations={}
     if(!parsed.success) throw fail(400,formatPrDraftError(parsed.error));
     if(Number(task.number)!==parsed.data.issueNumber) throw fail(400,'PR 关联的 Issue 与任务不一致','PR_ISSUE_MISMATCH');
     let verification={errors:[],checks:{state:'unknown',checkRuns:'unknown',statuses:'unknown'},pr:null};
-    if(!config.demo) verification=await verifyPrResult({payload:parsed.data,repo:config.repo,memberLogin:agent.login,token:config.githubToken,fetchImpl});
+    if(!config.demo) verification=await verifyPrResult({payload:parsed.data,repo:task.repo||config.repo,memberLogin:agent.login,token:config.githubToken,fetchImpl});
     if(verification.errors.length) throw fail(400,verification.errors.join('；'),'PR_DRAFT_INVALID');
     return submitAgentDraft(db,{taskId:task.id,memberId:agent.memberId,agentName:agent.agentName,agentTokenPrefix:agent.tokenPrefix,
       draft:{kind:'pr_result',summary:parsed.data.summary||parsed.data.prTitle||`PR #${parsed.data.prNumber}`,comment_md:'',comments:[],actions:[],references:[],confidence:0,model:parsed.data.model,
@@ -298,8 +301,9 @@ export function createApp(config,{db=openDatabase(config.dbPath),integrations={}
   }
   async function publishIssueDraft(req,res,body,draft) {
     const payload=draft.payload||{};
-    const templates=await getIssueTemplates(db,config,{fetchImpl});
-    const repoLabels=listLabels(db).map(label=>label.name);
+    const repo=draft.task?.repo||config.repo;
+    const templates=await getIssueTemplates(db,config,{fetchImpl,repo});
+    const repoLabels=listLabels(db,repo).map(label=>label.name);
     const shape={templateId:payload.templateId,title:payload.title,fields:payload.fields||{},labels:payload.labels||[],supplement:payload.supplement||'',
       dedupe:payload.dedupe||{queries:[],candidates:[],conclusion:'not_duplicate',rationale:''}};
     const inspection=inspectIssueDraft(shape,{templates:templates.templates,repoLabels});
@@ -307,7 +311,7 @@ export function createApp(config,{db=openDatabase(config.dbPath),integrations={}
     if(!config.demo) {
       const found=[];
       for(const query of (shape.dedupe.queries||[]).slice(0,3)) {
-        try { found.push(...await searchIssues({repo:config.repo,token:config.githubToken,query,state:'all',perPage:10,fetchImpl})); } catch { /* comment search failure below */ }
+        try { found.push(...await searchIssues({repo,token:config.githubToken,query,state:'all',perPage:10,fetchImpl})); } catch { /* comment search failure below */ }
       }
       const unique=[...new Map(found.map(item=>[item.number,item])).values()];
       if(unique.length) {
@@ -327,7 +331,7 @@ export function createApp(config,{db=openDatabase(config.dbPath),integrations={}
     const modelNote=draft.model&&draft.model!==draft.agentName?`（模型：${draft.model}）`:'';
     const annotation=`\n\n---\n> 本 Issue 由 Agent「${agentLabel}」生成${modelNote}，经 @${req.user.login} 审核后以本人身份创建。`;
     let issue;
-    try { issue=await createIssue({repo:config.repo,token,title:payload.title,body:`${inspection.body}${annotation}`,labels:payload.labels||[],fetchImpl}); }
+    try { issue=await createIssue({repo,token,title:payload.title,body:`${inspection.body}${annotation}`,labels:payload.labels||[],fetchImpl}); }
     catch(error) { markPublishError(db,draft.id,error.message); throw error; }
     markPublished(db,draft.id,issue.html_url);
     audit(req,'agent.issue_publish','agent_draft',draft.id,null,{issueNumber:issue.number,issueUrl:issue.html_url,identity:'member',agentName:agentLabel});
@@ -337,7 +341,7 @@ export function createApp(config,{db=openDatabase(config.dbPath),integrations={}
   async function publishPrDraft(req,res,draft) {
     const payload=draft.payload||{};
     if(!config.demo) {
-      const verification=await verifyPrResult({payload,repo:config.repo,memberLogin:req.user.login,token:config.githubToken,fetchImpl});
+      const verification=await verifyPrResult({payload,repo:draft.task?.repo||config.repo,memberLogin:req.user.login,token:config.githubToken,fetchImpl});
       if(verification.errors.length) throw fail(409,verification.errors.join('；'),'PR_DRAFT_INVALID');
     }
     markPublished(db,draft.id,payload.prUrl||'');
@@ -361,18 +365,20 @@ export function createApp(config,{db=openDatabase(config.dbPath),integrations={}
       // loses the hint if the Agent did not cache the task list response.
       const taskInfo={id:task.id,kind:task.kind,hint:task.hint,replyTo:task.replyTo,item:task.item};
       if(task.kind==='issue_create') {
-        const templates=await getIssueTemplates(db,config,{fetchImpl});
-        return res.json({kind:'issue_create',repo:config.repo,requirement:task.hint,task:taskInfo,
-          templates:templates.templates,labels:listLabels(db).map(label=>label.name),
-          instructions:issueTaskInstructions({repo:config.repo})});
+        const repo=task.repo||config.repo;
+        const templates=await getIssueTemplates(db,config,{fetchImpl,repo});
+        return res.json({kind:'issue_create',repo,requirement:task.hint,task:taskInfo,
+          templates:templates.templates,labels:listLabels(db,repo).map(label=>label.name),
+          instructions:issueTaskInstructions({repo})});
       }
       const context=await agentItemContext(task.itemId,task.messageId);
       if(!context) throw fail(404,'事务不存在');
       if(task.kind==='pr_create') {
+        const repo=task.repo||context.item?.repo||config.repo;
         let devflow=null,devflowError='';
-        try { devflow=await getDevflowSkill(db,config,{fetchImpl}); } catch(error) { devflowError=error.message; }
-        return res.json({...context,kind:'pr_create',repo:config.repo,baseRef:'master',devflow,devflowError,task:taskInfo,
-          instructions:prTaskInstructions({repo:config.repo})});
+        try { devflow=await getDevflowSkill(db,config,{fetchImpl,repo}); } catch(error) { devflowError=error.message; }
+        return res.json({...context,kind:'pr_create',repo,baseRef:'master',devflow,devflowError,task:taskInfo,
+          instructions:prTaskInstructions({repo})});
       }
       res.json({...context,task:taskInfo});
     });
@@ -404,12 +410,12 @@ export function createApp(config,{db=openDatabase(config.dbPath),integrations={}
       res.status(201).json({draft});
     });
     app.get('/api/agent/issue-templates',requireAgentToken,agentLimiter,async(req,res)=>{
-      z.object({}).strict().parse(req.query);
-      res.json(await getIssueTemplates(db,config,{fetchImpl}));
+      const query=z.object({repo:z.string().trim().max(200).optional()}).strict().parse(req.query);
+      res.json(await getIssueTemplates(db,config,{fetchImpl,repo:query.repo||config.repo}));
     });
     app.get('/api/agent/issues/search',requireAgentToken,agentLimiter,async(req,res)=>{
-      const query=z.object({q:z.string().trim().min(1).max(200),state:z.enum(['open','closed','all']).default('open'),label:z.string().trim().max(100).optional()}).strict().parse(req.query);
-      const items=await agentIssueSearch({query:query.q,state:query.state,label:query.label||''});
+      const query=z.object({q:z.string().trim().min(1).max(200),state:z.enum(['open','closed','all']).default('open'),label:z.string().trim().max(100).optional(),repo:z.string().trim().max(200).optional()}).strict().parse(req.query);
+      const items=await agentIssueSearch({query:query.q,state:query.state,label:query.label||'',repo:query.repo||config.repo});
       res.json({items});
     });
   }
@@ -494,14 +500,18 @@ export function createApp(config,{db=openDatabase(config.dbPath),integrations={}
   });
   app.use('/api',requireUser,csrfGuard(config),rateLimit({windowMs:60000,limit:240}));
   app.get('/api/dashboard',(req,res)=>{
-    const items=withUnread(allItems(),req.member.id),open=items.filter(i=>i.state==='open');
+    const repo=repoParam(req);
+    let items=withUnread(allItems(),req.member.id);
+    if(repo) items=items.filter(i=>String(i.repo||'').toLowerCase()===repo.toLowerCase());
+    const open=items.filter(i=>i.state==='open');
     const unreadTotal=items.reduce((sum,item)=>sum+item.unreadCount,0),mentionTotal=items.reduce((sum,item)=>sum+item.mentionCount,0);
-    res.json({stats:{openIssues:open.filter(i=>i.kind==='issue').length,openPRs:open.filter(i=>i.kind==='pr').length,overdue:open.filter(i=>i.overdue).length,myTasks:open.filter(i=>i.workflow!=='done'&&isParticipant(i,req.user)).length,unassigned:open.filter(i=>!i.ownerMemberId).length,ownerIssues:open.filter(i=>i.ownerIssue).length,needsReview:open.filter(i=>i.needsReview).length,unreadMessages:unreadTotal,mentions:mentionTotal,bugIssues:open.filter(i=>i.kind==='issue'&&hasLabel(i,'bug')).length,featureIssues:open.filter(i=>i.kind==='issue'&&hasLabel(i,'feature')).length,rfcIssues:open.filter(i=>i.kind==='issue'&&hasLabel(i,'rfc')).length},items,activity:db.prepare('SELECT id,title,detail,created_at AS createdAt FROM activity ORDER BY created_at DESC LIMIT 20').all(),lastSync:getSetting(db,'lastSync'),syncError:getSetting(db,'syncError')});
+    res.json({repo:repo||null,stats:{openIssues:open.filter(i=>i.kind==='issue').length,openPRs:open.filter(i=>i.kind==='pr').length,overdue:open.filter(i=>i.overdue).length,myTasks:open.filter(i=>i.workflow!=='done'&&isParticipant(i,req.user)).length,unassigned:open.filter(i=>!i.ownerMemberId).length,ownerIssues:open.filter(i=>i.ownerIssue).length,needsReview:open.filter(i=>i.needsReview).length,unreadMessages:unreadTotal,mentions:mentionTotal,bugIssues:open.filter(i=>i.kind==='issue'&&hasLabel(i,'bug')).length,featureIssues:open.filter(i=>i.kind==='issue'&&hasLabel(i,'feature')).length,rfcIssues:open.filter(i=>i.kind==='issue'&&hasLabel(i,'rfc')).length},items,activity:db.prepare('SELECT id,title,detail,created_at AS createdAt FROM activity ORDER BY created_at DESC LIMIT 20').all(),lastSync:getSetting(db,'lastSync'),syncError:getSetting(db,'syncError')});
   });
   app.get('/api/labels',async(req,res)=>{
-    z.object({}).strict().parse(req.query);
-    const access=await labelWriteAccess(db,config,req.member.id);
-    res.json({labels:listLabels(db),canEdit:access.canEdit,reason:access.reason,permissions:access.permissions});
+    const query=z.object({repo:z.string().trim().max(200).optional()}).strict().parse(req.query);
+    const repo=query.repo||config.repo;
+    const access=await labelWriteAccess(db,config,req.member.id,{repo});
+    res.json({repo,labels:listLabels(db,repo),canEdit:access.canEdit,reason:access.reason,permissions:access.permissions});
   });
   app.put('/api/items/:id/labels',rateLimit({windowMs:60000,limit:20,keyGenerator:req=>`item-labels:${req.member.id}`}),async(req,res)=>{
     fresh(req);
@@ -511,8 +521,9 @@ export function createApp(config,{db=openDatabase(config.dbPath),integrations={}
   });
   app.get('/api/items/unread',(req,res)=>{z.object({}).strict().parse(req.query);const summary=unreadSummary(db,req.member.id);res.json({items:summary,total:Object.values(summary).reduce((sum,item)=>sum+item.unread,0),mentions:Object.values(summary).reduce((sum,item)=>sum+item.mentions,0)});});
   app.get('/api/items',(req,res)=>{
-    let items=allItems();const {kind,state='open',mine,q,ownerMemberId,unassigned,ownerIssue,needsReview,module,unread,mentions,label,reviewRequested}=req.query;
+    let items=allItems();const {kind,state='open',mine,q,ownerMemberId,unassigned,ownerIssue,needsReview,module,unread,mentions,label,reviewRequested,repo}=req.query;
     if(reviewRequested!==undefined&&reviewRequested!=='me') throw fail(400,'评审邀请筛选仅支持 me');
+    if(repo) items=items.filter(i=>String(i.repo||'').toLowerCase()===String(repo).toLowerCase());
     if(kind) items=items.filter(i=>i.kind===kind);
     if(reviewRequested==='me') {
       const githubId=String(req.member.github_user_id || '');
@@ -534,10 +545,10 @@ export function createApp(config,{db=openDatabase(config.dbPath),integrations={}
     res.json({items:withUnread(items,req.member.id)});
   });
   app.get('/api/items/search',(req,res)=>{
-    const query=z.object({q:z.string().max(100).default('')}).strict().parse(req.query);
+    const query=z.object({q:z.string().max(100).default(''),repo:z.string().trim().max(200).optional()}).strict().parse(req.query);
     const needle=query.q.trim().toLowerCase();
-    const items=allItems().filter(item=>!needle||`${item.number} ${item.title}`.toLowerCase().includes(needle)).slice(0,8)
-      .map(item=>({id:item.id,number:item.number,kind:item.kind,title:item.title,state:item.state}));
+    const items=allItems().filter(item=>(!query.repo||String(item.repo||'').toLowerCase()===query.repo.toLowerCase())&&(!needle||`${item.number} ${item.title}`.toLowerCase().includes(needle))).slice(0,8)
+      .map(item=>({id:item.id,repo:item.repo||null,number:item.number,kind:item.kind,title:item.title,state:item.state}));
     res.json({items});
   });
   app.get('/api/items/:id/conversation',async(req,res)=>{
@@ -617,10 +628,12 @@ export function createApp(config,{db=openDatabase(config.dbPath),integrations={}
     });
     app.post('/api/agent/issue-tasks',rateLimit({windowMs:86400000,limit:5,keyGenerator:req=>`agent-issue-task:${req.member.id}`}),(req,res)=>{
       fresh(req);
-      const body=z.object({requirement:z.string().trim().min(10).max(2000),templateId:z.string().trim().max(100).optional(),hint:z.string().trim().max(500).optional(),clientRequestId:z.string().uuid().optional()}).strict().parse(req.body||{});
+      const body=z.object({requirement:z.string().trim().min(10).max(2000),templateId:z.string().trim().max(100).optional(),hint:z.string().trim().max(500).optional(),repo:z.string().trim().max(200).optional(),clientRequestId:z.string().uuid().optional()}).strict().parse(req.body||{});
+      const repo=body.repo||config.repo;
+      if(!configuredRepos.some(entry=>entry.toLowerCase()===repo.toLowerCase())) throw fail(400,'仓库未纳入本平台');
       const hint=[body.requirement,body.hint?`补充：${body.hint}`:'',body.templateId?`期望模板：${body.templateId}`:''].filter(Boolean).join('\n\n');
-      const result=createAgentTask(db,{kind:'issue_create',repo:config.repo,memberId:req.member.id,hint,clientRequestId:body.clientRequestId||randomUUID()});
-      if(result.created) audit(req,'agent.issue_task.create','agent_task',result.task.id,null,{templateId:body.templateId||''});
+      const result=createAgentTask(db,{kind:'issue_create',repo,memberId:req.member.id,hint,clientRequestId:body.clientRequestId||randomUUID()});
+      if(result.created) audit(req,'agent.issue_task.create','agent_task',result.task.id,null,{templateId:body.templateId||'',repo});
       res.status(result.created?201:200).json(result);
     });
     app.get('/api/agent/my-tasks',(req,res)=>{
@@ -628,8 +641,8 @@ export function createApp(config,{db=openDatabase(config.dbPath),integrations={}
       res.json({tasks:listTasksForMember(db,req.member.id)});
     });
     app.get('/api/issue-templates',async(req,res)=>{
-      fresh(req);z.object({}).strict().parse(req.query);
-      res.json(await getIssueTemplates(db,config,{fetchImpl}));
+      fresh(req);const query=z.object({repo:z.string().trim().max(200).optional()}).strict().parse(req.query);
+      res.json(await getIssueTemplates(db,config,{fetchImpl,repo:query.repo||config.repo}));
     });
     app.post('/api/items/:id/agent-task',rateLimit({windowMs:60000,limit:10,keyGenerator:req=>`agent-task:${req.member.id}`}),(req,res)=>{
       fresh(req);const body=z.object({hint:z.string().trim().max(500).optional(),messageId:z.string().min(1).max(200).optional(),kind:z.enum(['item_review','pr_create']).default('item_review')}).strict().parse(req.body||{});
@@ -639,7 +652,7 @@ export function createApp(config,{db=openDatabase(config.dbPath),integrations={}
       if(body.kind==='pr_create') {
         if(item.kind!=='issue') throw fail(400,'只能针对 Issue 创建提 PR 任务');
         if(body.messageId) throw fail(400,'提 PR 任务不支持评论锚点');
-        const result=createAgentTask(db,{kind:'pr_create',itemId:item.id,repo:config.repo,number:item.number,memberId:req.member.id,hint:body.hint||''});
+        const result=createAgentTask(db,{kind:'pr_create',itemId:item.id,repo:repoForItem(item),number:item.number,memberId:req.member.id,hint:body.hint||''});
         if(result.created) audit(req,'agent.pr_task.create','item',item.id,null,{taskId:result.task.id});
         return res.status(result.created?201:200).json(result);
       }
@@ -652,7 +665,7 @@ export function createApp(config,{db=openDatabase(config.dbPath),integrations={}
         if(target.kind==='review_comment'&&(item.kind!=='pr'||!/^[1-9]\d*$/.test(reviewId))) throw fail(400,'只能回复 PR 的行内检视意见','INVALID_REPLY_TARGET');
         messageId=target.id;reviewCommentId=reviewId;
       }
-      const result=createAgentTask(db,{itemId:item.id,repo:config.repo,number:item.number,memberId:req.member.id,hint:body.hint||'',messageId,reviewCommentId});
+      const result=createAgentTask(db,{itemId:item.id,repo:repoForItem(item),number:item.number,memberId:req.member.id,hint:body.hint||'',messageId,reviewCommentId});
       if(result.created) audit(req,'agent.task.create','item',item.id,null,{taskId:result.task.id,replyTo:reviewCommentId||messageId||undefined});
       res.status(result.created?201:200).json(result);
     });
@@ -738,7 +751,7 @@ export function createApp(config,{db=openDatabase(config.dbPath),integrations={}
       if(draft.kind!=='pr_result') throw fail(400,'只有 PR 结果草稿支持刷新');
       let payload={...(draft.payload||{})};
       if(!config.demo) {
-        const verification=await verifyPrResult({payload,repo:config.repo,memberLogin:req.user.login,token:config.githubToken,fetchImpl});
+        const verification=await verifyPrResult({payload,repo:draft.task?.repo||config.repo,memberLogin:req.user.login,token:config.githubToken,fetchImpl});
         payload={...payload,checks:verification.checks,pr:verification.pr,verifyErrors:verification.errors,refreshedAt:new Date().toISOString()};
       }
       updateDraftPayload(db,draft.id,payload);

@@ -234,47 +234,58 @@ export function createServices(db,config,integrations={}) {
     if (config.demo) {publicPortal.demoProjection();return {count:items().length,lastSync:getSetting(db,'lastSync')};}
     const next=Date.parse(getSetting(db,'nextSyncAllowedAt','') || '');
     if (Number.isFinite(next)&&next>Date.now()) throw Object.assign(new Error('GitHub 接口正在退避，请稍后重试'),{status:429});
-    const hadBaseline=!!getSetting(db,'lastSync'),newItems=[];
-    try {
-      const publication=await publicPortal.beginProjection();
-      const snapshot=await fetchItems({repo:config.repo,token:config.githubToken});
-      // Injected item fetchers mean a test/offline sync; never add network calls then.
-      const labelSnapshot=integrations.fetchLabels
-        ? await integrations.fetchLabels({repo:config.repo,token:config.githubToken}).catch(()=>null)
-        : integrations.fetchItems ? null : await fetchRepositoryLabels({repo:config.repo,token:config.githubToken}).catch(()=>null);
-      const publicSnapshot=await publicPortal.finishProjection(publication,snapshot);
-      db.exec('BEGIN IMMEDIATE');
+    const repos=Array.isArray(config.repos)&&config.repos.length?config.repos:[config.repo];
+    const hadBaseline=!!getSetting(db,'lastSync'),newItems=[],failures=[];
+    let total=0,lastSync=null,firstError=null;
+    const publication=await publicPortal.beginProjection();
+    for (const repo of repos) {
       try {
-        if(labelSnapshot) syncRepositoryLabels(db,labelSnapshot);
-        for (const item of snapshot) {
-          const old=db.prepare('SELECT * FROM items WHERE id=?').get(item.id);
-          if (!old) {newItems.push(item);db.prepare('INSERT INTO items(id,number,data,repository_id) VALUES (?,?,?,?)').run(item.id,item.number,JSON.stringify(item),config.repo);}
-          else {
-            const reopened=JSON.parse(old.data).state==='closed'&&item.state==='open'&&old.workflow==='done';
-            db.prepare('UPDATE items SET data=?,repository_id=?,needs_review=CASE WHEN ? THEN 1 ELSE needs_review END,version=version+CASE WHEN data<>? THEN 1 ELSE 0 END WHERE id=?').run(JSON.stringify(item),config.repo,Number(reopened),JSON.stringify(item),item.id);
+        const snapshot=await fetchItems({repo,token:config.githubToken,primaryRepo:config.repo});
+        // Injected item fetchers mean a test/offline sync; never add network calls then.
+        const labelSnapshot=integrations.fetchLabels
+          ? await integrations.fetchLabels({repo,token:config.githubToken}).catch(()=>null)
+          : integrations.fetchItems ? null : await fetchRepositoryLabels({repo,token:config.githubToken}).catch(()=>null);
+        // The public portal projects the primary repository only.
+        const publicSnapshot=repo.toLowerCase()===config.repo.toLowerCase() ? await publicPortal.finishProjection(publication,snapshot) : null;
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          if(labelSnapshot) syncRepositoryLabels(db,labelSnapshot,repo);
+          for (const item of snapshot) {
+            const old=db.prepare('SELECT * FROM items WHERE id=?').get(item.id);
+            if (!old) {newItems.push({...item,repo});db.prepare('INSERT INTO items(id,number,data,repository_id) VALUES (?,?,?,?)').run(item.id,item.number,JSON.stringify(item),repo);}
+            else {
+              const reopened=JSON.parse(old.data).state==='closed'&&item.state==='open'&&old.workflow==='done';
+              db.prepare('UPDATE items SET data=?,repository_id=?,needs_review=CASE WHEN ? THEN 1 ELSE needs_review END,version=version+CASE WHEN data<>? THEN 1 ELSE 0 END WHERE id=?').run(JSON.stringify(item),repo,Number(reopened),JSON.stringify(item),item.id);
+            }
+          }
+          if (publicSnapshot) publicPortal.commitProjection(publicSnapshot);
+          const at=nowISO();setSetting(db,'lastSync',at);setSetting(db,'nextSyncAllowedAt',null);
+          addActivity(db,'GitHub 同步完成',`同步 ${repo} 的 ${snapshot.length} 条 PR / Issue，保留平台处理字段。`);db.exec('COMMIT');
+          lastSync=at;total+=snapshot.length;
+        } catch(error) {db.exec('ROLLBACK');throw error;}
+      } catch(error) {
+        failures.push(repo);
+        firstError=firstError || error;
+        if (error.retryAt) setSetting(db,'nextSyncAllowedAt',new Date(error.retryAt).toISOString());
+      }
+    }
+    if (!lastSync && failures.length) {
+      setSetting(db,'syncError','GitHub 同步失败，已保留原数据；请检查网络、权限与 API 配额');
+      throw firstError;
+    }
+    setSetting(db,'syncError',failures.length?`部分仓库同步失败：${failures.join('、')}，其余数据已更新` : null);
+    if(hadBaseline&&newItems.length&&getSetting(db,'rules').enabled) {
+      try {
+        for(const item of newItems) {
+          const payload={action:'opened',sender:{id:item.authorId,login:item.author},[item.kind==='pr'?'pull_request':'issue']:{number:item.number},repository:{full_name:item.repo}};
+          for(const notice of eventNotifications(item,payload,item.kind==='pr'?'pull_request':'issues',null)) {
+            enqueue(item,notice.member,{type:notice.type,reason:notice.reason,key:notice.key||`item-new:${item.id}:${notice.member.id}`,detail:notice.detail});
           }
         }
-        publicPortal.commitProjection(publicSnapshot);
-        const lastSync=nowISO();setSetting(db,'lastSync',lastSync);setSetting(db,'syncError',null);setSetting(db,'nextSyncAllowedAt',null);
-        addActivity(db,'GitHub 同步完成',`同步 ${snapshot.length} 条 PR / Issue，保留平台处理字段。`);db.exec('COMMIT');
-        if(hadBaseline&&newItems.length&&getSetting(db,'rules').enabled) {
-          try {
-            for(const item of newItems) {
-              const payload={action:'opened',sender:{id:item.authorId,login:item.author},[item.kind==='pr'?'pull_request':'issue']:{number:item.number}};
-              for(const notice of eventNotifications(item,payload,item.kind==='pr'?'pull_request':'issues',null)) {
-                enqueue(item,notice.member,{type:notice.type,reason:notice.reason,key:notice.key||`item-new:${item.id}:${notice.member.id}`,detail:notice.detail});
-              }
-            }
-            await runReminders();
-          } catch { /* notification delivery must not mark the data sync as failed */ }
-        }
-        return {count:snapshot.length,lastSync};
-      } catch(error) {db.exec('ROLLBACK');throw error;}
-    } catch(error) {
-      setSetting(db,'syncError','GitHub 同步失败，已保留原数据；请检查网络、权限与 API 配额');
-      if (error.retryAt) setSetting(db,'nextSyncAllowedAt',new Date(error.retryAt).toISOString());
-      throw error;
+        await runReminders();
+      } catch { /* notification delivery must not mark the data sync as failed */ }
     }
+    return {count:total,lastSync};
   }
   function sync() {if(!syncPromise) syncPromise=syncInner().finally(()=>{syncPromise=null;});return syncPromise;}
   async function runInner() {
@@ -289,7 +300,7 @@ export function createServices(db,config,integrations={}) {
         if (db.prepare("SELECT id FROM notifications WHERE item_id=? AND recipient_member_id=? AND reason='超期或长时间未更新' AND status IN ('pending','sending') LIMIT 1").get(item.id,member.id)) continue;
         const recent=db.prepare("SELECT sent_at FROM notifications WHERE item_id=? AND recipient_member_id=? AND reason='超期或长时间未更新' AND status='sent' ORDER BY sent_at DESC LIMIT 1").get(item.id,member.id);
         if (recent&&now-Date.parse(recent.sent_at)<rules.reminderCooldownHours*3600000) continue;
-        const changed=enqueue(item,member,{type:'stale',reason:'超期或长时间未更新',key:`stale:${config.repo}:${item.id}:${member.id}:${Math.floor(now/(rules.reminderCooldownHours*3600000))}`});
+        const changed=enqueue(item,member,{type:'stale',reason:'超期或长时间未更新',key:`stale:${item.repo||config.repo}:${item.id}:${member.id}:${Math.floor(now/(rules.reminderCooldownHours*3600000))}`});
         if(deliveryContext(member).errorCode) result.skipped+=changed;else result.queued+=changed;
       }
     }
@@ -383,20 +394,30 @@ export function createServices(db,config,integrations={}) {
   function queueAssignment(item,actorId,requestId) {
     if(config.demo||!getSetting(db,'rules').enabled||!item.ownerMemberId) return;
     const member=memberById(item.ownerMemberId),actor=memberById(actorId);
-    if(member&&member.id!==actorId) enqueue(item,member,{type:'assignment',reason:`${actor?`@${actor.github_login}`:'管理员'} 在平台将任务分派给你`,key:`assignment:${config.repo}:${item.id}:${item.version}:${member.id}`,detail:{url:item.url,actor:actor?.github_login||''}});
+    if(member&&member.id!==actorId) enqueue(item,member,{type:'assignment',reason:`${actor?`@${actor.github_login}`:'管理员'} 在平台将任务分派给你`,key:`assignment:${item.repo||config.repo}:${item.id}:${item.version}:${member.id}`,detail:{url:item.url,actor:actor?.github_login||''}});
     addAudit(db,{actorId,action:'notification.assignment',targetType:'item',targetId:item.id,after:{recipientMemberId:member?.id || null},requestId});
   }
   async function onWebhook(payload,delivery,event,{alreadySynced=false}={}) {
-    if(payload.repository?.full_name?.toLowerCase()!==config.repo.toLowerCase()) return;
+    const repos=Array.isArray(config.repos)&&config.repos.length?config.repos:[config.repo];
+    const payloadRepo=typeof payload.repository?.full_name==='string'?payload.repository.full_name:'';
+    if(!payloadRepo||!repos.some(repo=>repo.toLowerCase()===payloadRepo.toLowerCase())) return;
     if(db.prepare('SELECT id FROM webhook_deliveries WHERE id=?').get(delivery)) return;
     const number=payload.issue?.number||payload.pull_request?.number||payload.check_run?.pull_requests?.[0]?.number;
+    const lookupRow=(num,repo)=>{
+      if(!Number.isSafeInteger(num)) return null;
+      if(!repo) return db.prepare('SELECT id FROM items WHERE number=?').get(num)||null;
+      const exact=db.prepare('SELECT id FROM items WHERE number=? AND lower(repository_id)=lower(?)').get(num,repo);
+      return exact||db.prepare('SELECT id FROM items WHERE number=? AND repository_id IS NULL').get(num)||null;
+    };
     // Conversation writes are the real-time path; only fall back to a full
     // repository sync when the item is not present locally yet.
-    if(number&&!db.prepare('SELECT id FROM items WHERE number=?').get(number)) {
+    const localRow=lookupRow(number,payloadRepo);
+    if(number&&!localRow) {
       if(syncPromise) await syncPromise;
       await sync();
     }
-    const item=items().find(i=>i.number===(payload.issue?.number||payload.pull_request?.number||payload.check_run?.pull_requests?.[0]?.number));
+    const matched=localRow?localRow.id:(lookupRow(number,payloadRepo)?.id||null);
+    const item=matched?items().find(i=>i.id===matched):null;
     let previousCI=null;
     if(item&&event==='check_run'&&payload.check_run?.name) {
       const row=db.prepare("SELECT json_extract(detail,'$.conclusion') AS conclusion FROM item_events WHERE item_id=? AND category='ci' AND lower(json_extract(detail,'$.name'))=lower(?) ORDER BY occurred_at DESC LIMIT 1").get(item.id,payload.check_run.name);
@@ -409,7 +430,7 @@ export function createServices(db,config,integrations={}) {
       db.prepare('INSERT INTO webhook_deliveries VALUES (?,?)').run(delivery,nowISO());
       if(item&&getSetting(db,'rules').enabled) {
         for(const notice of eventNotifications(item,payload,event,previousCI)) {
-          enqueue(item,notice.member,{type:notice.type,reason:notice.reason,key:notice.key||`evt:${config.repo}:${delivery}:${notice.member.id}`,detail:notice.detail});
+          enqueue(item,notice.member,{type:notice.type,reason:notice.reason,key:notice.key||`evt:${payloadRepo}:${delivery}:${notice.member.id}`,detail:notice.detail});
         }
       }
       db.exec('COMMIT');

@@ -396,3 +396,5 @@
 .agent-unverified.is-red{color:#b3402f}
 .agent-pr-meta{display:flex;flex-direction:column;gap:3px;font-size:12px;margin:0 0 10px}
 .agent-pr-meta code{font-size:11px;color:#8a918a;word-break:break-all}
+.repo-switcher select{border:1px solid #dbe4e9;border-radius:5px;background:#fff;color:#5b7280;font-size:10px;padding:3px 6px;max-width:220px;cursor:pointer}
+.repo-switcher select:focus{outline:none;border-color:#89bfb2}

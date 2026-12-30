@@ -10,13 +10,20 @@ export function identityId(value) {
 }
 const strings = (values, select) => [...new Set((Array.isArray(values) ? values : []).map(select).filter(value => typeof value === 'string' && value))];
 
-export function normalizeIssue(issue, pull) {
+// The primary repository keeps the historical `github:<number>` id so existing
+// rows and links stay valid; other repositories namespace the owner and name.
+export function itemIdForRepo(repo, number, primaryRepo) {
+  if (!repo || !primaryRepo || String(repo).toLowerCase() === String(primaryRepo).toLowerCase()) return `github:${number}`;
+  const [owner, name] = String(repo).split('/');
+  return `github:${owner}:${name}:${number}`;
+}
+export function normalizeIssue(issue, pull, { repo, primaryRepo } = {}) {
   if (!issue || !Number.isSafeInteger(issue.number) || issue.number < 1 || !['open', 'closed'].includes(issue.state)) {
     throw new IntegrationError('GitHub returned invalid issue data');
   }
   const isPR = Boolean(issue.pull_request || pull);
   const item = {
-    id: `github:${issue.number}`,
+    id: itemIdForRepo(repo, issue.number, primaryRepo),
     number: issue.number,
     kind: isPR ? 'pr' : 'issue',
     title: typeof issue.title === 'string' ? issue.title : '',
@@ -151,7 +158,7 @@ async function ciStatus(base, sha, request) {
   return 'success';
 }
 
-export async function fetchRepositoryItems({ repo, token, fetchImpl = fetch, timeoutMs = 10000 }) {
+export async function fetchRepositoryItems({ repo, token, fetchImpl = fetch, timeoutMs = 10000, primaryRepo = repo }) {
   if (typeof repo !== 'string' || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo) || repo.split('/').some(part => part === '.' || part === '..')) {
     throw new IntegrationError('Invalid GitHub repository');
   }
@@ -166,7 +173,7 @@ export async function fetchRepositoryItems({ repo, token, fetchImpl = fetch, tim
   // on larger repositories. Only open PRs need live review/check enrichment.
   for (const issue of issues) {
     // Validate the core issue before using its number in any request path.
-    let item = normalizeIssue(issue);
+    let item = normalizeIssue(issue, null, { repo, primaryRepo });
     let pull;
     if (issue.pull_request && issue.state === 'open') {
       ({ data: pull } = await request(`${base}/pulls/${issue.number}`));
@@ -175,7 +182,7 @@ export async function fetchRepositoryItems({ repo, token, fetchImpl = fetch, tim
       }
     }
     if (pull) {
-      item = normalizeIssue(issue, pull);
+      item = normalizeIssue(issue, pull, { repo, primaryRepo });
       item.ciStatus = await ciStatus(base, pull.head.sha, request);
     }
     // Concurrent changes during pagination can repeat an issue; keep one row.
