@@ -118,6 +118,28 @@ test('no auto review tasks are created when agent access is disabled', async t =
   assert.equal(tasks(db).length, 0);
 });
 
+test('auto review tasks carry each PR repository when multiple repositories are configured', async t => {
+  const db = openDatabase(':memory:'); t.after(() => db.close());
+  const alice = addTestMember(db, { githubId: '501', login: 'alice' });
+  setSetting(db, 'rules', { enabled: false, staleHours: 48, reminderCooldownHours: 24 });
+  setAutoReviewEnabled(db, alice.id, true);
+  const secondary = 'AISBench/autoeval-platform';
+  const config = configForTests({ agentEnabled: true, repos: ['AISBench/benchmark', secondary] });
+  const snapshots = { 'AISBench/benchmark': [], [secondary]: [] };
+  const services = createServices(db, config, {
+    fetchItems: async ({ repo }) => snapshots[repo], fetchLabels: async () => [],
+  });
+  await services.sync();
+  snapshots['AISBench/benchmark'] = [pr(930)];
+  snapshots[secondary] = [pr(931, { id: `github:AISBench:autoeval-platform:931`, repo: secondary, url: `https://github.com/${secondary}/pull/931` })];
+  await services.sync();
+  const rows = tasks(db).sort((a, b) => a.number - b.number);
+  assert.deepEqual(rows.map(row => [row.number, row.repo, row.member_id]), [
+    [930, 'AISBench/benchmark', alice.id],
+    [931, secondary, alice.id],
+  ]);
+});
+
 test('webhook discovery of an unknown PR syncs and creates auto review tasks', async t => {
   const db = openDatabase(':memory:'); t.after(() => db.close());
   const alice = addTestMember(db, { githubId: '501', login: 'alice' });

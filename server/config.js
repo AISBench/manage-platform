@@ -42,6 +42,10 @@ export function loadConfig(env = process.env) {
   const base=new URL(env.BASE_URL || `http://127.0.0.1:${port}`);
   if (!['http:','https:'].includes(base.protocol) || base.username || base.password || base.pathname!=='/' || base.search || base.hash) throw new Error('BASE_URL must be an HTTP(S) origin without credentials or path');
   const list=value=>(value || '').split(',').map(s=>s.trim().toLowerCase()).filter(Boolean);
+  const primaryRepo=env.GITHUB_REPO || 'AISBench/benchmark';
+  // GITHUB_REPOS lets one deployment manage several repositories; the primary
+  // GITHUB_REPO stays first so existing ids and links keep working.
+  const repos=[...new Set([primaryRepo,...String(env.GITHUB_REPOS || '').split(/[\s,]+/).map(s=>s.trim()).filter(Boolean)])];
   const agentAdaptorUrl=(env.AGENT_ADAPTOR_URL || '').trim().replace(/\/+$/,'');
   const agentAdaptorTimeoutMs=Number(env.AGENT_ADAPTOR_TIMEOUT_MS || 15000);
   if (agentAdaptorUrl) {
@@ -62,7 +66,7 @@ export function loadConfig(env = process.env) {
   const config={
     demo,port,baseUrl:base.origin,host:env.HOST || '127.0.0.1',secure:base.protocol==='https:',
     dbPath:path.resolve(env.DATA_DIR || 'data',demo?'demo.sqlite':'platform.sqlite'),
-    repo:env.GITHUB_REPO || 'AISBench/benchmark',
+    repo:primaryRepo,repos,
     githubClientId:env.GITHUB_CLIENT_ID || '',githubClientSecret:env.GITHUB_CLIENT_SECRET || '',
     githubToken:env.GITHUB_TOKEN || '',webhookSecret:env.GITHUB_WEBHOOK_SECRET || '',
     githubActionsToken:env.GITHUB_ACTIONS_TOKEN || '',
@@ -85,7 +89,8 @@ export function loadConfig(env = process.env) {
     eventRetentionDays:Number(env.EVENT_RETENTION_DAYS || 30),
     recordRetentionDays:Number(env.RECORD_RETENTION_DAYS || 180),
   };
-  if (!/^[\w.-]+\/[\w.-]+$/.test(config.repo) || config.repo.split('/').some(v=>v==='.'||v==='..')) throw new Error('Invalid GITHUB_REPO');
+  const repoPattern=/^[\w.-]+\/[\w.-]+$/;
+  if (config.repos.some(repo=>!repoPattern.test(repo)||repo.split('/').some(v=>v==='.'||v==='..'))) throw new Error('Invalid GITHUB_REPO');
   if (!Number.isFinite(config.syncIntervalMs) || config.syncIntervalMs<60000) throw new Error('SYNC_INTERVAL_MINUTES must be >=1');
   if (!Number.isInteger(config.conversationPollMinutes) || config.conversationPollMinutes < 1 || config.conversationPollMinutes > 1440) throw new Error('CONVERSATION_POLL_MINUTES must be an integer from 1 to 1440');
   if ([config.eventRetentionDays,config.recordRetentionDays].some(n=>!Number.isInteger(n)||n<1||n>3650)) throw new Error('Retention days must be integers from 1 to 3650');

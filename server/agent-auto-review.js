@@ -29,14 +29,14 @@ export function createAutoReviewTasks(db, config, newItems) {
   for (const item of prs) {
     for (const member of members) {
       const result = createTask(db, {
-        kind: 'item_review', itemId: item.id, repo: config.repo, number: item.number,
+        kind: 'item_review', itemId: item.id, repo: item.repo || config.repo, number: item.number,
         memberId: member.id, hint: '新 PR 自动检视',
       });
       if (!result.created) continue;
       tasks.push(result.task);
       addAudit(db, {
         actorId: null, action: 'agent.auto_review.task', targetType: 'agent_task', targetId: result.task.id,
-        after: { itemId: item.id, number: item.number, memberId: member.id },
+        after: { itemId: item.id, repo: item.repo || config.repo, number: item.number, memberId: member.id },
       });
     }
   }
