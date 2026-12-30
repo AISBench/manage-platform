@@ -6,6 +6,7 @@ import { decryptWebhookUrl } from './feishu-webhooks.js';
 import { createPublicService } from './public-service.js';
 import { mentionLogins, syncConversationBatch, upsertFromWebhook } from './conversation.js';
 import { syncRepositoryLabels } from './labels.js';
+import { createAutoReviewTasks } from './agent-auto-review.js';
 
 export function isQuietTime(start,end,now=new Date()) {
   if (!start || !end || start===end) return false;
@@ -274,6 +275,10 @@ export function createServices(db,config,integrations={}) {
       throw firstError;
     }
     setSetting(db,'syncError',failures.length?`部分仓库同步失败：${failures.join('、')}，其余数据已更新` : null);
+    if(hadBaseline&&newItems.length) {
+      try { createAutoReviewTasks(db,config,newItems); }
+      catch { addActivity(db,'自动检视任务创建失败','新 PR 已同步，但自动检视任务创建失败'); }
+    }
     if(hadBaseline&&newItems.length&&getSetting(db,'rules').enabled) {
       try {
         for(const item of newItems) {
